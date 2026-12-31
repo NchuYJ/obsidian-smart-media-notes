@@ -1,11 +1,11 @@
 /**
- * VideoContainer.tsx — React 媒体播放器组件
+ * VideoContainer.tsx — React media player component
  *
- * 支持视频和音频两种模式：
- *   - 视频：播放器撑满可用高度，字幕叠加层浮于底部
- *   - 音频：播放器自适应内容高度（compact 控制栏），剩余空间留给字幕/播放列表
+ * Supports video and audio modes:
+ *   - Video fills the available height, with a subtitle overlay at the bottom.
+ *   - Audio uses compact controls, leaving space for subtitles and the playlist.
  *
- * 音频检测：通过 URL 扩展名判断（.mp3/.m4a/.ogg 等）
+ * Detects audio by URL extension (.mp3/.m4a/.ogg, etc.).
  */
 
 import React, { useRef, useState, useEffect } from "react";
@@ -32,7 +32,7 @@ interface PlayerHandle {
   };
 }
 
-// ---- 类型 ----
+// ---- Types ----
 
 export interface PlaylistInfo {
   files: TFile[];
@@ -46,22 +46,23 @@ interface VideoContainerProps {
   setupError: (err: string) => void;
   subtitles?: SubtitleCue[];
   onSubtitleChange: (cue: SubtitleCue | null) => void;
+  onPlaybackTimeChange?: (seconds: number) => void;
   showSubtitleOverlay?: boolean;
   showSubtitleBrowser?: boolean;
   subtitleOverlayFontSize?: string; // small / medium / large / xlarge
   playlist?: PlaylistInfo | null;
   onNavigatePlaylist?: (file: TFile) => void;
-  // 由外部指定是否为音频（本地文件的 blob URL 无法通过扩展名检测）
+  // Allow explicit audio detection because local blob URLs have no file extension.
   isAudio?: boolean;
   // Direct URLs from yt-dlp often lack file extensions; avoid platform players.
   forceNativePlayer?: boolean;
-  // 听写模式
+  // Dictation mode
   dictationMode?: boolean;
-  dictationLoopCount?: number;  // 0=无限
-  dictationLoopGap?: number;    // 间隔秒数
+  dictationLoopCount?: number;  // 0 = unlimited.
+  dictationLoopGap?: number;    // Gap in seconds.
 }
 
-// ---- 组件 ----
+// ---- Component ----
 
 const VideoContainer: React.FC<VideoContainerProps> = ({
   url,
@@ -70,6 +71,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
   setupError,
   subtitles,
   onSubtitleChange,
+  onPlaybackTimeChange,
   showSubtitleOverlay,
   showSubtitleBrowser,
   playlist,
@@ -87,17 +89,17 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
   const [playing, setPlaying] = useState(false);
   const [activeSubtitle, setActiveSubtitle] = useState<SubtitleCue | null>(null);
 
-  // 听写循环状态
+  // Dictation loop state.
   const loopCountRef = useRef(0);
   const loopPauseRef = useRef(false);
 
-  // 当字幕变化时重置循环计数
+  // Reset the loop count when the subtitle changes.
   useEffect(() => {
     loopCountRef.current = 0;
     loopPauseRef.current = false;
   }, [activeSubtitle?.start]);
 
-  // 音频模式：优先用外部传入的 isAudio（本地文件 blob URL 无法通过扩展名检测）
+  // Prefer the explicit isAudio flag because local blob URLs have no file extension.
   const audio = isAudioProp ?? isAudioFile(url);
   const hls = isHlsUrl(url);
   const bilibili = !forceNativePlayer && isBilibiliUrl(url);
@@ -105,7 +107,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
   const bilibiliEmbedUrl = bilibili ? toBilibiliEmbedUrl(url, start || 0) : null;
   const youtubeEmbedUrl = youtube ? toYouTubeEmbedUrl(url, start || 0) : null;
 
-  // 根据设置计算字体大小
+  // Compute font size from settings.
   const sizeMap: Record<string, { text: string; ts: string }> = {
     small: { text: "13px", ts: "10px" },
     medium: { text: "15px", ts: "12px" },
@@ -115,7 +117,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
   const fs = sizeMap[subtitleOverlayFontSize] || sizeMap.large;
   const subtitleList = subtitles ?? [];
 
-  // ---- 副作用 ----
+  // ---- Effects ----
 
   useEffect(() => {
     setPlaying(false);
@@ -143,7 +145,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
     }
   }, [activeSubtitle]);
 
-  // ---- 事件处理 ----
+  // ---- Event handlers ----
 
   const onReady = () => {
     if (!playerRef.current) return;
@@ -153,12 +155,13 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
 
   const handleProgress = (state: { playedSeconds: number }) => {
     const currentTime = state.playedSeconds || 0;
+    onPlaybackTimeChange?.(currentTime);
     const nextSubtitle = findCueAtTime(subtitleList, currentTime);
     if (nextSubtitle?.start !== activeSubtitle?.start) {
       setActiveSubtitle(nextSubtitle);
       onSubtitleChange(nextSubtitle);
     }
-    // 听写模式：循环当前字幕片段（支持次数限制+间隔）
+    // Dictation mode: repeat the current cue with a configurable limit and gap.
     if (dictationMode && activeSubtitle && playerRef.current) {
       const endTime = activeSubtitle.end;
       const startTime = activeSubtitle.start;
@@ -166,14 +169,14 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
         const maxCount = dictationLoopCount || 0;
         loopCountRef.current++;
         if (maxCount > 0 && loopCountRef.current >= maxCount) {
-          // 达到最大循环次数 → 跳到下一句
+          // Advance to the next cue after reaching the repetition limit.
           const idx = subtitleList.findIndex((c) => c.start === activeSubtitle.start);
           if (idx >= 0 && idx < subtitleList.length - 1) {
             playerRef.current.seekTo(subtitleList[idx + 1].start);
           }
           loopCountRef.current = 0;
         } else {
-          // 插入间隔暂停
+          // Pause between repetitions.
           loopPauseRef.current = true;
           window.setTimeout(() => {
             if (playerRef.current) {
@@ -187,7 +190,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
   };
 
   const handleSubtitleClick = (cue: SubtitleCue) => {
-    // 立即更新激活字幕，避免循环逻辑用旧字幕数据
+    // Update the active cue immediately so loop logic does not use stale data.
     setActiveSubtitle(cue);
     onSubtitleChange(cue);
     loopCountRef.current = 0;
@@ -198,21 +201,21 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
   const hasSubtitles = subtitles && subtitles.length > 0;
   const reserveSubtitleBanner = Boolean(dictationMode || showSubtitleOverlay);
 
-  // ---- 渲染 ----
+  // ---- Rendering ----
 
-  // 播放器的尺寸策略：
-  //   视频：width/height 100%，flex:1 撑满
-  //   音频：width 100%，height 固定 54px（紧凑音频控制栏高度）
+  // Player sizing:
+  //   Video: 100% width/height with flex: 1 to fill the available space.
+  //   Audio: 100% width and a fixed 54px height for compact controls.
   const playerStyle: React.CSSProperties = audio
     ? { width: "100%", height: "54px" }
     : { width: "100%", height: "100%" };
 
-  // 播放器容器：视频撑满，音频只占内容高度
+  // Video fills the container; audio uses only its content height.
   const playerWrapperStyle: React.CSSProperties = audio
     ? { position: "relative", flex: "0 0 auto" }
     : { position: "relative", flex: "1 1 auto", minHeight: 0 };
 
-  // 字幕：音频模式下自动占剩余空间
+  // Subtitles fill the remaining space in audio mode.
   const subtitleStyle: React.CSSProperties = audio
     ? {
         flex: "1 1 auto",
@@ -261,7 +264,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
             >
               {formatSecondsAsTimestamp(cue.start)}
             </span>
-            {/* 听写模式下隐藏文字，仅留时间轴供点击跳转 */}
+            {/* Hide text in dictation mode while keeping clickable timestamps. */}
             <span
               className="smn-subtitle-text"
               style={dictationMode ? { visibility: "hidden" } : undefined}
@@ -278,7 +281,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
       className="smn-video-container"
       style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%" }}
     >
-      {/* 播放器容器 */}
+      {/* Player container. */}
       <div
         className={
           audio
@@ -434,7 +437,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
         )}
       </div>
 
-      {/* 当前字幕 banner — 始终占位，避免出现/消失时布局抖动 */}
+      {/* Reserve space for the current subtitle banner to prevent layout shifts. */}
       {reserveSubtitleBanner && (
         <div
           className={
@@ -494,7 +497,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
         </div>
       )}
 
-      {/* 播放列表导航 */}
+      {/* Playlist navigation. */}
       {playlist && (
         <div
           className="smn-playlist-nav"
@@ -556,7 +559,7 @@ const VideoContainer: React.FC<VideoContainerProps> = ({
         </div>
       )}
 
-      {/* 字幕浏览器 */}
+      {/* Subtitle browser. */}
       {hasSubtitles && showSubtitleBrowser && (
         <div ref={subtitleListRef} className="smn-subtitle-browser" style={subtitleStyle}>
           <div

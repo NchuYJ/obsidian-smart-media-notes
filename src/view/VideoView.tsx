@@ -36,6 +36,7 @@ interface EphemeralState {
   start: number;
   subtitles: SubtitleCue[];
   onSubtitleChange: (cue: SubtitleCue | null) => void;
+  onPlaybackTimeChange?: (seconds: number) => void;
   showSubtitleOverlay: boolean;
   showSubtitleBrowser: boolean;
   subtitleOverlayFontSize?: string;
@@ -75,12 +76,14 @@ export class VideoView extends ItemView {
     this.saveTimeOnUnload = state.saveTimeOnUnload;
     this.root.render(
       React.createElement(VideoContainer, {
+        key: `${state.url}:${state.start}`,
         url: state.url,
         start: state.start,
         setupPlayer: state.setupPlayer,
         setupError: state.setupError,
         subtitles: state.subtitles,
         onSubtitleChange: state.onSubtitleChange,
+        onPlaybackTimeChange: state.onPlaybackTimeChange,
         showSubtitleOverlay: state.showSubtitleOverlay,
         showSubtitleBrowser: state.showSubtitleBrowser,
         subtitleOverlayFontSize: state.subtitleOverlayFontSize,

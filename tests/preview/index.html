@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Smart Media Notes · Subtitle Reader</title>
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    :root {
+      --background-primary: #fff; --background-secondary: #f8f8fb;
+      --background-modifier-border: #e6e6ec; --background-modifier-hover: #f0f1f7;
+      --text-normal: #33343d; --text-muted: #787b8a; --text-faint: #9295a3;
+      --text-accent: #6464be; --interactive-accent: #7772cc; --text-selection: #efedf9;
+      --font-interface: "Segoe UI", "Microsoft YaHei", sans-serif;
+      --font-text: "Segoe UI", "Microsoft YaHei", sans-serif;
+      --font-monospace: Consolas, monospace; --workspace-bg: #f0f0f5;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 38px 24px 70px; background: var(--workspace-bg); color: var(--text-normal); font-family: var(--font-text); }
+    body.theme-dark {
+      --workspace-bg: #16171c; --background-primary: #202127; --background-secondary: #25262d;
+      --background-modifier-border: #353640; --background-modifier-hover: #30313b;
+      --text-normal: #dcdee8; --text-muted: #a0a3b3; --text-faint: #83879b;
+      --text-accent: #b7acf0; --text-selection: #39334e;
+    }
+    .preview-top { display: flex; align-items: center; gap: 12px; max-width: 880px; margin: 0 auto 20px; color: var(--text-muted); font-size: 12px; }
+    .preview-top strong { color: var(--text-normal); font-size: 13px; font-weight: 600; }
+    .preview-top button { margin-left: auto; padding: 6px 12px; border: 1px solid var(--background-modifier-border); border-radius: 8px; background: var(--background-primary); color: var(--text-normal); cursor: pointer; }
+    article { max-width: 880px; margin: auto; padding: 42px 44px 36px; border: 1px solid var(--background-modifier-border); border-radius: 16px; background: var(--background-primary); }
+    .note-path { margin-bottom: 24px; color: var(--text-faint); font-size: 11px; letter-spacing: .03em; }
+    h1 { margin: 0 0 10px; font-size: 27px; font-weight: 650; letter-spacing: -.03em; }
+    .note-description { margin-bottom: 28px; color: var(--text-muted); font-size: 13px; line-height: 1.8; }
+    /* Deliberately loose note defaults verify that the reader owns its paragraph spacing. */
+    article p { margin: 32px 0; line-height: 2.5; }
+    article a { display: block; margin: 20px 0; }
+    details { margin-top: 28px; color: var(--text-muted); font-size: 12px; }
+    summary { cursor: pointer; }
+    pre { overflow: auto; padding: 18px; border-radius: 10px; background: var(--background-secondary); color: var(--text-muted); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .preview-note { margin-top: 25px; color: var(--text-faint); font-size: 11px; line-height: 1.8; }
+    .demo-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:18px; font-size:11px; color:var(--text-muted); }
+    .demo-controls button { border:1px solid var(--background-modifier-border); border-radius:6px; padding:5px 8px; background:var(--background-secondary); color:var(--text-normal); cursor:pointer; }
+    .vl-term { text-decoration:underline dotted var(--text-accent); text-underline-offset:4px; }
+    .preview-modal { position:fixed; inset:0; display:grid; place-items:center; background:#0006; padding:20px; z-index:10; }
+    .preview-modal > div { width:min(760px,100%); padding:24px; border-radius:14px; background:var(--background-primary); }
+    .preview-modal p { font-size:13px; color:var(--text-muted); line-height:1.7; }
+    .preview-modal textarea { background:var(--background-secondary); color:var(--text-normal); border:1px solid var(--background-modifier-border); padding:12px; border-radius:8px; }
+    @media (max-width: 600px) { body { padding: 16px 12px 36px; } article { padding: 26px 16px; } h1 { font-size: 23px; } .preview-top span { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="preview-top"><strong>Smart Media Notes</strong><span>Subtitle reader · Component preview</span><button id="theme" type="button">Dark mode</button></div>
+  <article class="markdown-rendered">
+    <div class="note-path">Language learning / Video notes</div>
+    <h1>Read subtitles as continuous text</h1>
+    <div class="note-description">Keep every sentence connected to its moment in the video, so you can read, quote, and review in one place.</div>
+    <div class="demo-controls">
+      <button id="demo-play">Simulate playback</button><button id="demo-next">Next cue</button><button id="demo-gap">Subtitle gap</button>
+      <button id="demo-other">Switch video</button><button id="demo-reset">Reset simulation</button><button id="demo-vocab">Check VocabLab annotations</button>
+      <span id="demo-position">0.00s (simulated)</span><span id="vocab-status"></span>
+    </div>
+    <div id="transcript"></div>
+    <details><summary>View transcript code block</summary><pre id="block-source"></pre></details>
+    <div class="preview-note">This preview uses a supplied four-sentence excerpt with demonstration timestamps. Imported transcripts use the subtitle file's original timestamps.</div>
+  </article>
+  <script src="/preview.js"></script>
+</body>
+</html>

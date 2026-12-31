@@ -22,6 +22,15 @@ import {
 } from "./settings";
 import { VideoView, MediaLibraryView, VIDEO_VIEW, LIBRARY_VIEW } from "./view/VideoView";
 import { resolveBilibiliSource } from "./media/bilibiliResolver";
+import { parseTranscriptTarget, TRANSCRIPT_ACTION, TRANSCRIPT_LINK_PREFIX } from "./subtitles/transcript";
+import { buildTranscriptBlock, parseTranscriptBlock, TRANSCRIPT_BLOCK_LANGUAGE } from "./subtitles/transcriptBlock";
+import { TranscriptPlayback } from "./subtitles/playback";
+import { replaceTranscriptBlock } from "./subtitles/editTranscript";
+import { TranscriptLayoutModal } from "./view/TranscriptLayoutModal";
+import { TranscriptBlock } from "./view/TranscriptBlock";
+import { TranscriptLinks } from "./view/TranscriptLinks";
+import { SubtitleTranscriptModal } from "./view/SubtitleTranscriptModal";
+import { VaultSubtitleModal } from "./view/VaultSubtitleModal";
 import {
   formatSecondsAsTimestamp,
   parseTimestampToSeconds,
@@ -63,6 +72,7 @@ interface VideoEphemeralState {
   start: number;
   subtitles: SubtitleCue[];
   onSubtitleChange: (cue: SubtitleCue | null) => void;
+  onPlaybackTimeChange?: (seconds: number) => void;
   showSubtitleOverlay: boolean;
   showSubtitleBrowser: boolean;
   subtitleOverlayFontSize?: string;
@@ -226,12 +236,13 @@ export default class SmartMediaNotesPlugin extends Plugin {
   mobileTimestampRailView: MarkdownView | null = null;
   mobileTimestampRailEditMode: boolean = false;
   currentSubtitle: SubtitleCue | null = null;
+  readonly transcriptPlayback = new TranscriptPlayback();
   directUrlMap: Record<string, DirectUrlEntry> = {};
   editor: Editor | null = null;
   mediaRecorder: MediaRecorder | null = null;
   recordedChunks: Blob[] = [];
 
-  // 听写模式
+  // Dictation mode
   dictationMode: boolean = false;
   dictationLoopTimer: number | null = null;
 
@@ -267,6 +278,27 @@ export default class SmartMediaNotesPlugin extends Plugin {
     );
 
     await this.loadSettings();
+
+    this.registerMarkdownCodeBlockProcessor(TRANSCRIPT_BLOCK_LANGUAGE, (source, el, ctx) => {
+      const data = parseTranscriptBlock(source);
+      if (!data) {
+        el.createDiv({ cls: "smn-transcript-error", text: 'Invalid transcript block. Keep source: "media URL or path" and [00:01.250] Subtitle text.' });
+        return;
+      }
+      ctx.addChild(new TranscriptBlock(el, data, (target) => this.seekToTranscriptSource(target.source, target.time), {
+        playback: this.transcriptPlayback,
+        edit: () => new TranscriptLayoutModal(this.app, source, (updated) =>
+          this.saveTranscriptLayout(ctx.sourcePath, () => ctx.getSectionInfo(el), source, updated)).open(),
+      }));
+    });
+    this.registerMarkdownPostProcessor((el, ctx) => {
+      if (!el.querySelector(`a[href^="${TRANSCRIPT_LINK_PREFIX}"]`)) return;
+      ctx.addChild(new TranscriptLinks(el, (target) => this.seekToTranscriptSource(target.source, target.time)));
+    });
+    this.registerObsidianProtocolHandler(TRANSCRIPT_ACTION, (params) => {
+      const target = parseTranscriptTarget(params.source || "", params.time || "");
+      if (target) void this.seekToTranscriptSource(target.source, target.time);
+    });
 
     // Reconcile saved media from vault notes
     this.addCommand({
@@ -407,7 +439,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
           });
           div.appendChild(button);
         } else if (/^https?:\/\//i.test(raw)) {
-          // 兜底：http/https URL 直接传给播放器（YouTube、流媒体等）
+          // Fallback: pass HTTP/HTTPS URLs directly to the player (YouTube, streams, etc.).
           const div = el.createEl("div");
           const button = div.createEl("button");
           const display = alias || raw.length > 55 ? (alias || raw).length > 55 ? (alias || raw).slice(0, 52) + "..." : (alias || raw) : raw;
@@ -648,7 +680,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
           this.editor = editor;
           new PodcastModal(this.app, this, selectedUrl, editor).open();
         } else if (/^https?:\/\//i.test(selectedUrl)) {
-          // 兜底：http/https URL 直接传给播放器（YouTube、流媒体等）
+          // Fallback: pass HTTP/HTTPS URLs directly to the player (YouTube, streams, etc.).
           void this.activateView(selectedUrl, editor, null, {
             alias: selectedAlias,
             sourceUrl: selectedUrl,
@@ -822,6 +854,15 @@ export default class SmartMediaNotesPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "insert-subtitle-transcript",
+      name: "Insert subtitle transcript",
+      icon: "captions",
+      editorCallback: (editor: Editor) => {
+        new SubtitleTranscriptModal(this.app, this, editor).open();
+      },
+    });
+
+    this.addCommand({
       id: "start-voice-recording",
       name: "Start voice recording",
       icon: "mic",
@@ -841,7 +882,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       },
     });
 
-    // ---- 听写模式命令 ----
+    // ---- Dictation commands ----
     this.addCommand({
       id: "toggle-dictation",
       name: "Toggle dictation mode",
@@ -851,7 +892,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
         if (!this.dictationMode) {
           this.stopDictationLoop();
         }
-        // 刷新所有播放器视图以更新 UI
+        // Refresh every player view to update the UI.
         const leaves = this.app.workspace.getLeavesOfType(VIDEO_VIEW);
         leaves.forEach((leaf) => {
           if (leaf.view instanceof VideoView && leaf.view.currentEphemeralState) {
@@ -932,6 +973,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
   }
 
   onunload(): void {
+    this.transcriptPlayback.dispose();
     this.stopDictationLoop();
     this.player = null;
     this.editor = null;
@@ -1060,7 +1102,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
     const legacyCached = this.settings.subtitleLibrary[url];
     if (legacyCached && legacyCached.length) return legacyCached;
 
-    // Try subtitleFileMap with both keys — 从 vault 文件加载
+    // Try both subtitleFileMap keys and load subtitles from a vault file.
     let mappedPath = "";
     for (const key of aliasKeys) {
       mappedPath = this.settings.subtitleFileMap[key];
@@ -1072,7 +1114,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
           const content = await this.app.vault.adapter.read(mappedPath);
           const cues = parseSubtitleFile(content, mappedPath);
           if (cues.length) {
-            // 缓存在内存中，不写 data.json
+            // Cache in memory without writing to data.json.
             this.settings.subtitleLibrary[stableKey] = cues;
             return cues;
           }
@@ -1159,6 +1201,104 @@ export default class SmartMediaNotesPlugin extends Plugin {
   }
 
   // ---- URL resolution ----
+  getTranscriptSource(editor: Editor): string {
+    const selected = editor.getSelection().trim();
+    if (selected) {
+      const source = parseTimestampUrlBlock(selected).url;
+      if (this.resolveMediaUrl(source) || /^https?:\/\//i.test(source) || source.startsWith("__system__:")) return source;
+    }
+    const text = editor.getValue().replace(/\r/g, "");
+    const cursor = editor.getCursor("from");
+    const offset = text.split("\n").slice(0, cursor.line).reduce((length, line) => length + line.length + 1, 0) + cursor.ch;
+    const blocks: RegExpExecArray[] = [];
+    const pattern = /^```timestamp-url[^\S\n]*\n([\s\S]*?)^```[^\S\n]*$/gm;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) blocks.push(match);
+    const preceding = blocks.filter((block) => block.index < offset);
+    const block = preceding[preceding.length - 1] || blocks[0];
+    if (block) return parseTimestampUrlBlock(block[1]).url;
+    if (this.currentMediaVaultFile) return this.currentMediaVaultFile.path;
+    if (this.currentUrl?.startsWith("blob:") && !/^(?:__system__:|[a-z]:[\\/]|\/)/i.test(this.currentMediaSourceUrl)) return this.currentUrl;
+    return this.currentMediaSourceUrl || this.currentUrlKey || "";
+  }
+
+  insertSubtitleTranscript(editor: Editor, content: string, fileName: string, source: string): boolean {
+    if (/^(blob:|app:\/\/)/i.test(source)) {
+      new Notice("Open this media from a vault file, a saved local path, or a web URL before inserting linked text.");
+      return false;
+    }
+    const transcript = buildTranscriptBlock(parseSubtitleFile(content, fileName), source, fileName.replace(/\.[^.]+$/, ""));
+    if (!transcript) {
+      new Notice("No valid subtitle text was found. Choose an SRT or VTT file with valid time ranges.");
+      return false;
+    }
+    editor.replaceSelection(`\n\n${transcript}\n\n`);
+    new Notice("Subtitle transcript inserted. Click a sentence in reading mode to jump playback.");
+    return true;
+  }
+
+  async saveTranscriptLayout(
+    sourcePath: string, getSection: () => { lineStart: number; lineEnd: number } | null, original: string, updated: string,
+  ): Promise<void> {
+    const section = getSection();
+    if (!section) throw new Error("Could not find the transcript block. Reopen the layout editor.");
+    const view = this.app.workspace.getLeavesOfType("markdown").map((leaf) => leaf.view).find((view) =>
+      view instanceof MarkdownView && view.file?.path === sourcePath && view.getMode() === "source") as MarkdownView | undefined;
+    if (view) {
+      const before = view.editor.getValue();
+      const after = replaceTranscriptBlock(before, section, original, updated);
+      let start = 0;
+      while (start < before.length && start < after.length && before[start] === after[start]) start++;
+      let beforeEnd = before.length;
+      let afterEnd = after.length;
+      while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) { beforeEnd--; afterEnd--; }
+      if (before !== after) view.editor.replaceRange(after.slice(start, afterEnd), view.editor.offsetToPos(start), view.editor.offsetToPos(beforeEnd));
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath(sourcePath);
+    if (!(file instanceof TFile)) throw new Error("The note containing this transcript was moved or deleted.");
+    await this.app.vault.process(file, (note) => replaceTranscriptBlock(note, section, original, updated));
+  }
+
+  async seekToTranscriptSource(source: string, seconds: number): Promise<void> {
+    if (!source || !Number.isFinite(seconds) || seconds < 0) return;
+    try {
+      const path = source.startsWith("vault://") ? source.slice(8) : source;
+      const file = this.app.vault.getAbstractFileByPath(path);
+      const vaultFile = file instanceof TFile && MEDIA_EXTENSIONS.includes(file.extension.toLowerCase()) ? file : null;
+      const isSystemPath = /^(?:[a-z]:[\\/]|\/)/i.test(source);
+      const isVaultPath = source.startsWith("vault://") || !/^[a-z][a-z\d+.-]*:/i.test(source) && !isSystemPath;
+      if (isVaultPath && !vaultFile) {
+        new Notice("The vault media linked to this subtitle could not be found.");
+        return;
+      }
+      const resolved = vaultFile
+        ? { playableUrl: this.app.vault.getResourcePath(vaultFile), displayPath: vaultFile.path, vaultFile }
+        : source.startsWith("__system__:") || isSystemPath
+          ? { playableUrl: isSystemPath ? `__system__:${source}` : source, displayPath: isSystemPath ? source : source.slice(11), vaultFile: null }
+          : this.resolveMediaUrl(source);
+      if (!resolved && !/^https?:\/\//i.test(source)) {
+        new Notice("The media linked to this subtitle could not be found.");
+        return;
+      }
+      const sameSource = vaultFile
+        ? this.currentMediaVaultFile?.path === vaultFile.path
+        : [this.currentMediaSourceUrl, this.currentUrlKey, this.currentUrl, this.currentMediaDisplayPath].includes(source);
+      if (sameSource && this.player && this.app.workspace.getLeavesOfType(VIDEO_VIEW).length) {
+        this.seekToTimestamp(seconds);
+        return;
+      }
+      await this.activateView(resolved?.playableUrl || source, null, vaultFile, {
+        sourceUrl: vaultFile?.path || source,
+        displayPath: resolved?.displayPath || source,
+        startTime: seconds,
+      });
+    } catch (error) {
+      console.error("Smart Media Notes: subtitle jump failed", error);
+      new Notice("Could not open the media linked to this subtitle.");
+    }
+  }
+
   resolveMediaUrl(text: string): ResolvedMedia | null {
     if (!text || typeof text !== "string") return null;
     let trimmed = normalizeMediaCandidate(text);
@@ -1905,13 +2045,13 @@ export default class SmartMediaNotesPlugin extends Plugin {
     new Notice(`Subtitle index reconciled: ${kept} mappings kept, ${removed} stale mappings removed.`);
   }
 
-  async importSubtitlesForUrl(url: string, file: File): Promise<void> {
+  async importSubtitlesForUrl(url: string, file: Pick<File, "name" | "text">): Promise<void> {
     return this.importSubtitlesForMedia(url, file);
   }
 
   async importSubtitlesForMedia(
     url: string,
-    file: File,
+    file: Pick<File, "name" | "text">,
     mediaContext?: {
       alias?: string;
       sourceUrl?: string;
@@ -3008,6 +3148,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       sourceUrl?: string;
       displayPath?: string;
       directPlaybackOverride?: boolean;
+      startTime?: number;
     },
   ): Promise<void> {
     let resolvedUrl = url;
@@ -3054,7 +3195,9 @@ export default class SmartMediaNotesPlugin extends Plugin {
     }
     if (!usedDirectUrl && !systemPath && Platform.isMobileApp && isYouTubeUrl(url)) {
       this.clearMobileTimestampRail();
-      window.open(toYouTubeWatchUrl(url), "_blank", "noopener,noreferrer");
+      window.open(mediaContext?.startTime != null
+        ? toExternalTimestampUrl(url, mediaContext.startTime) || toYouTubeWatchUrl(url)
+        : toYouTubeWatchUrl(url), "_blank", "noopener,noreferrer");
       new Notice("Opening YouTube externally on mobile.");
       return;
     }
@@ -3072,6 +3215,11 @@ export default class SmartMediaNotesPlugin extends Plugin {
         new Notice("Bilibili direct playback enabled for this video.");
       }
     }
+    if (!this.app.workspace.getLeavesOfType(VIDEO_VIEW).some((leaf) =>
+      leaf.view instanceof VideoView && leaf.view.currentEphemeralState?.url === resolvedUrl)) {
+      this.player = null;
+      this.setPlaying = null;
+    }
     this.currentUrl = resolvedUrl;
     this.currentUrlKey = systemPath || isBilibiliUrl(url) || usedDirectUrl ? url : resolvedUrl;
     this.currentUrlCanSeek = usedDirectUrl || (!isYouTubeUrl(url) && (!isBilibiliUrl(url) || resolvedUrl !== url));
@@ -3079,6 +3227,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
     this.currentMediaSourceUrl = mediaContext?.sourceUrl || url;
     this.currentMediaDisplayPath = mediaContext?.displayPath || mediaContext?.sourceUrl || url;
     this.currentMediaVaultFile = vaultFile;
+    const playbackSession = this.transcriptPlayback.begin(this.getSubtitleAliasKeys(url, vaultFile), mediaContext?.startTime ?? this.settings.urlStartTimeMap.get(url) ?? 0);
     this.editor = editor;
     await this.showMobileTimestampRail(editor);
     const isBilibiliDirectAttempt = isBilibiliUrl(url) && resolvedUrl !== url;
@@ -3090,7 +3239,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
     for (const leaf of leaves) {
       if (leaf.view instanceof VideoView) {
         const subs = await this.getSubtitlesForUrl(url, vaultFile);
-        // 检测音频：使用原始 URL（本地文件 blob URL 无法通过扩展名检测）
+        // Detect audio using the original URL; local blob URLs have no file extension.
         const audio = isAudioFile(url) ||
           (systemPath ? isAudioFile(systemPath) : false) ||
           (vaultFile?.extension
@@ -3134,6 +3283,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
             }
           },
           saveTimeOnUnload: async () => {
+            this.transcriptPlayback.stop(playbackSession);
             if (this.player) {
               this.settings.urlStartTimeMap.set(
                 url,
@@ -3143,10 +3293,10 @@ export default class SmartMediaNotesPlugin extends Plugin {
             this.clearMobileTimestampRail();
             await this.saveSettings();
           },
-          start:
-            ~~(this.settings.urlStartTimeMap.get(url) || 0),
+          start: mediaContext?.startTime ?? ~~(this.settings.urlStartTimeMap.get(url) || 0),
           subtitles: subs,
           onSubtitleChange: this.setCurrentSubtitle.bind(this),
+          onPlaybackTimeChange: (seconds) => this.transcriptPlayback.update(playbackSession, seconds),
           showSubtitleOverlay:
             this.settings.showSubtitleOverlay !== false,
           showSubtitleBrowser:
@@ -3178,17 +3328,17 @@ export default class SmartMediaNotesPlugin extends Plugin {
 
   // ---- Settings persistence ----
   //
-  // subtitleLibrary 只做运行时内存缓存，不写入 data.json。
-  // 字幕数据存储在 vault 的 .srt/.vtt 文件中，通过 subtitleFileMap 映射。
-  // 每次启动时 subtitleLibrary 从空开始，访问字幕时按需从磁盘文件加载。
+  // subtitleLibrary is a runtime memory cache and is never written to data.json.
+  // Subtitle data lives in vault .srt/.vtt files mapped through subtitleFileMap.
+  // Start with an empty cache and load subtitles from disk on demand.
 
   async loadSettings(): Promise<void> {
     const data = (await this.loadData()) as PersistedSettingsData | null;
     if (data) {
-      // 如果 data.json 里残留了旧版 subtitleLibrary，清理掉
+      // Remove the legacy subtitleLibrary cache from data.json.
       if (data.subtitleLibrary && Object.keys(data.subtitleLibrary).length > 0) {
         data.subtitleLibrary = {};
-        // 立即保存清理后的数据
+        // Save the cleaned data immediately.
         await this.saveData({ ...data, subtitleLibrary: {} });
       }
 
@@ -3207,7 +3357,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
           data.ytdlpPath || data.youtubeDlpPath || DEFAULT_SETTINGS.ytdlpPath,
         ytdlpQuality: data.ytdlpQuality || DEFAULT_SETTINGS.ytdlpQuality,
         urlStartTimeMap: map,
-        // 强制字幕缓存为空 — 从磁盘文件按需加载
+        // Start with an empty subtitle cache and load files on demand.
         subtitleLibrary: {},
         subtitleFileMap: data.subtitleFileMap || {},
         directPlaybackOverrides: data.directPlaybackOverrides || {},
@@ -3230,7 +3380,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
   }
 
   async saveSettings(): Promise<void> {
-    // 不持久化 subtitleLibrary — 它只是运行时缓存
+    // Exclude subtitleLibrary from persistence; it is only a runtime cache.
     const { subtitleLibrary: _subtitleLibrary, ...toSave } = this.settings;
     await this.saveData({
       ...toSave,
@@ -3583,9 +3733,13 @@ class SubtitleModal extends Modal {
       cls: "smn-subtitle-modal-link",
     });
     const pickerRow = contentEl.createEl("div", { cls: "smn-subtitle-import-row" });
+    const vaultButton = pickerRow.createEl("button", {
+      cls: "smn-subtitle-import-button mod-cta",
+      text: "Choose from vault",
+    });
     const pickButton = pickerRow.createEl("button", {
       cls: "smn-subtitle-import-button",
-      text: "Choose subtitle file",
+      text: "Choose from device",
     });
     const pickedName = pickerRow.createEl("span", {
       cls: "smn-subtitle-import-name",
@@ -3598,16 +3752,38 @@ class SubtitleModal extends Modal {
       ".srt,.vtt,text/vtt,application/x-subrip",
     );
     input.addClass("smn-hidden-file-input");
-    pickButton.addEventListener("click", () => input.click());
+    let importing = false;
+    const importFile = async (file: Pick<File, "name" | "text">): Promise<void> => {
+      if (importing) return;
+      importing = true;
+      pickedName.setText(file.name);
+      pickButton.disabled = true;
+      vaultButton.disabled = true;
+      try {
+        await this.plugin.importSubtitlesForUrl(targetUrl, file);
+        this.close();
+      } catch (error) {
+        console.error("Smart Media Notes: subtitle import failed", error);
+        new Notice("Could not import that subtitle file. Please try again.");
+      } finally {
+        importing = false;
+        pickButton.disabled = false;
+        vaultButton.disabled = false;
+      }
+    };
+    vaultButton.addEventListener("click", () => {
+      if (importing) return;
+      new VaultSubtitleModal(this.app, (file) => {
+        void importFile({ name: file.name, text: () => this.app.vault.read(file) });
+      }).open();
+    });
+    pickButton.addEventListener("click", () => { if (!importing) input.click(); });
     input.onchange = async (e: Event) => {
       const target = e.target as HTMLInputElement;
       const file = target.files?.[0];
       if (!file) return;
-      pickedName.setText(file.name);
-      pickButton.setText("Importing...");
-      pickButton.disabled = true;
-      await this.plugin.importSubtitlesForUrl(targetUrl, file);
-      this.close();
+      await importFile(file);
+      input.value = "";
     };
   }
 

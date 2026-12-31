@@ -75,17 +75,17 @@ export function getAudioFormats(): string[] {
   return _currentAudioFormats.split(",");
 }
 
-/** 判断 URL/路径是否为音频文件 */
+/** Check whether a URL or path points to an audio file. */
 export function isAudioFile(url: string): boolean {
   return AUDIO_EXTENSIONS_RE.test(url);
 }
 
-/** 判断 URL 是否为 HLS / m3u8 播放列表 */
+/** Check whether a URL points to an HLS / m3u8 playlist. */
 export function isHlsUrl(url: string): boolean {
   return /\.m3u8(?:[/?#]|$)/i.test(normalizeMediaCandidate(url));
 }
 
-/** 判断 URL 是否为 Bilibili 页面或短链 */
+/** Check whether a URL is a Bilibili page or short link. */
 export function isBilibiliUrl(url: string): boolean {
   const trimmed = normalizeMediaCandidate(url);
   if (!/^https?:\/\//i.test(trimmed)) return false;
@@ -97,7 +97,7 @@ export function isBilibiliUrl(url: string): boolean {
   }
 }
 
-/** 将 Bilibili 视频页转换为官方 iframe 播放器地址；短链无法离线展开时返回 null。 */
+/** Convert a Bilibili video page to its official iframe URL; return null for unresolved short links. */
 export function toBilibiliEmbedUrl(url: string, startSeconds = 0): string | null {
   const trimmed = normalizeMediaCandidate(url);
   try {
@@ -262,44 +262,31 @@ export function formatSecondsAsTimestamp(totalSeconds: number): string {
 }
 
 export function parseTimestampToSeconds(value: string): number | null {
+  if (!/^\d+(?::\d+){1,2}(?:[.,]\d+)?$/.test(value.trim())) return null;
   const parts = value.trim().replace(",", ".").split(":").map((v) => Number(v));
-  if (parts.some((part) => Number.isNaN(part))) return null;
+  if (parts.some((part) => !Number.isFinite(part))) return null;
   const [hh, mm, ss] = parts.length === 3 ? parts : [0, parts[0], parts[1]];
-  return hh * 3600 + mm * 60 + ss;
+  const seconds = hh * 3600 + mm * 60 + ss;
+  return ss < 60 && (parts.length === 2 || mm < 60) && Number.isFinite(seconds) ? seconds : null;
 }
 
 export function parseSubtitleFile(content: string, fileName?: string): SubtitleCue[] {
   const normalized = content.replace(/\r/g, "").trim();
   if (!normalized) return [];
 
-  if (fileName?.toLowerCase().endsWith(".vtt") || normalized.startsWith("WEBVTT")) {
-    return normalized.split(/\n\s*\n/).map((block) => block.trim())
-      .filter(Boolean).map((block) => {
-        const lines = block.split("\n").map((line) => line.trim()).filter(Boolean);
-        const cueLines = lines[0] === "WEBVTT" ? lines.slice(1) : lines;
-        const timeLine = cueLines.find((line) => line.includes("-->"));
-        if (!timeLine) return null;
-        const [startRaw, endRaw] = timeLine.split("-->").map((item) => item.trim().split(" ")[0]);
-        const text = cueLines.slice(cueLines.indexOf(timeLine) + 1).join(" ").trim();
-        const start = parseTimestampToSeconds(startRaw);
-        const end = parseTimestampToSeconds(endRaw);
-        if (start == null || end == null || !text) return null;
-        return { start, end, text };
-      }).filter(Boolean) as SubtitleCue[];
-  }
-
   return normalized.split(/\n\s*\n/).map((block) => block.trim())
     .filter(Boolean).map((block) => {
+      if (/^(NOTE|STYLE|REGION)(?:\s|$)/.test(block)) return null;
       const lines = block.split("\n").map((line) => line.trim()).filter(Boolean);
       const timeLine = lines.find((line) => line.includes("-->"));
       if (!timeLine) return null;
-      const [startRaw, endRaw] = timeLine.split("-->").map((item) => item.trim());
+      const [startRaw, endRaw] = timeLine.split("-->").map((item) => item.trim().split(/\s+/)[0]);
       const text = lines.slice(lines.indexOf(timeLine) + 1).join(" ").trim();
       const start = parseTimestampToSeconds(startRaw);
       const end = parseTimestampToSeconds(endRaw);
-      if (start == null || end == null || !text) return null;
+      if (start == null || end == null || end <= start || !text) return null;
       return { start, end, text };
-    }).filter(Boolean) as SubtitleCue[];
+    }).filter((cue): cue is SubtitleCue => cue !== null).sort((a, b) => a.start - b.start);
 }
 
 export function findCueAtTime(subtitles: SubtitleCue[], currentTime: number): SubtitleCue | null {
@@ -434,28 +421,28 @@ export function parseTimestampUrlBlock(source: string): { alias?: string; url: s
   return { url: s };
 }
 
-// 听写模式 — 文本对比
+// Dictation mode: text comparison
 // ============================================================
 
-/** 单词对比结果 */
+/** Word comparison result. */
 export interface WordDiff {
   word: string;
-  correct: boolean; // true=绿色(正确), false=红色(错误)
+  correct: boolean; // true = green (correct), false = red (incorrect).
 }
 
 /**
- * 对比用户输入与字幕原文，逐词标记正误
+ * Compare user input with the original subtitle and mark each word as correct or incorrect.
  *
- * 算法：
- *   1. 归一化（去标点、小写）
- *   2. 用 LCS 思想做贪心对齐
- *   3. 匹配到的词标绿，用户多出的词标红，字幕多出的词标红（缺失）
+ * Algorithm:
+ *   1. Normalize by removing punctuation and converting to lowercase.
+ *   2. Align matching words greedily in sequence.
+ *   3. Mark matches green, extra input words red, and missing reference words red.
  */
 export function compareDictation(
   userText: string,
   referenceText: string,
 ): { userWords: WordDiff[]; refWords: string[]; allCorrect: boolean } {
-  // 分词：按空格/标点分割，保留原始大小写
+  // Split on whitespace and punctuation, preserving the original case.
   const tokenize = (s: string) =>
     s.trim().split(/\s+/).filter((w) => w.length > 0);
   const normalize = (s: string) =>
@@ -466,13 +453,13 @@ export function compareDictation(
   const userNorm = userRaw.map(normalize);
   const refNorm = refRaw.map(normalize);
 
-  // 贪心对齐：对每个用户词，在参考词中找最近未匹配的相同词
+  // For each input word, find the next unmatched identical reference word.
   const used = new Array(refNorm.length).fill(false);
   const userWords: WordDiff[] = [];
 
   for (const [wi, uw] of userNorm.entries()) {
     let matched = false;
-    // 先在参考词中查找
+    // Search the reference words first.
     for (let ri = 0; ri < refNorm.length; ri++) {
       if (!used[ri] && refNorm[ri] === uw) {
         used[ri] = true;
@@ -483,7 +470,7 @@ export function compareDictation(
     userWords.push({ word: userRaw[wi], correct: matched });
   }
 
-  // 参考词中未匹配的 = 用户漏掉的
+  // Unmatched reference words were omitted from the input.
   const missedWords: string[] = [];
   for (let ri = 0; ri < refNorm.length; ri++) {
     if (!used[ri]) missedWords.push(refRaw[ri]);
@@ -496,8 +483,8 @@ export function compareDictation(
 }
 
 /**
- * 把对比结果格式化为带颜色的 HTML 字符串
- * 用于插入 Obsidian 笔记（Obsidian 支持内联 HTML）
+ * Format comparison results as colored HTML for insertion into Obsidian notes.
+ * Obsidian supports inline HTML.
  */
 export function formatDictationResult(
   diff: { userWords: WordDiff[]; refWords: string[] },
@@ -505,7 +492,7 @@ export function formatDictationResult(
 ): string {
   const parts: string[] = [];
 
-  // 用户输入行
+  // User input row.
   parts.push('<p><b>Your input:</b><br>');
   for (const w of diff.userWords) {
     if (w.correct) {
@@ -516,12 +503,12 @@ export function formatDictationResult(
   }
   parts.push('</p>');
 
-  // 字幕原文行
+  // Original subtitle row.
   parts.push('<p><b>Original:</b><br>');
   parts.push(`<span style="color:var(--text-normal)">${subtitleText}</span>`);
   parts.push('</p>');
 
-  // 漏掉的词
+  // Omitted words.
   if (diff.refWords.length > 0) {
     parts.push(
       `<p><b>Missed:</b> <span style="color:orange">${diff.refWords.join(", ")}</span></p>`,

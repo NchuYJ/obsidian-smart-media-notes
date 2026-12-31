@@ -6,6 +6,32 @@ The project started on 2026-05-14 and was developed over two days of intensive i
 
 ---
 
+## [1.4.0] — Subtitle Reader
+
+### Added
+- Insert SRT / VTT subtitles from the vault or device into a dedicated `smn-transcript` code block.
+- Read subtitles as one continuous paragraph, with clickable sentences that reopen the linked media at their original timestamps.
+- Collapse and expand the reader card, adjust text size, and copy the transcript.
+- Highlight the current sentence using playback-time feedback from the matching media player.
+- Edit transcript text and paragraph breaks through the Layout editor. Blank lines start paragraphs while preserving cue timing.
+- Protect layout saves against stale edits and preserve surrounding note content, including unsaved editor changes.
+- Check English source text and run transcript tests in the release workflow.
+
+### Changed
+- Standardized plugin labels, tooltips, notices, accessibility text, default titles, comments, and documentation in English.
+- New transcript imports always use code blocks. Existing Markdown subtitle links remain supported.
+- Subtitle imports preserve millisecond start and end times; legacy start-only blocks remain supported.
+
+### Fixed
+- VocabLab can annotate saved words inside transcript sentences in reading mode. Word interactions no longer trigger sentence seeking, and playback updates preserve vocabulary annotations.
+- Switching media sources or closing the player clears the previous transcript's playback highlight.
+
+### Limitations
+- Synchronized highlighting requires player time feedback; external players and iframe modes without time feedback cannot synchronize.
+- VocabLab's reading features apply in reading mode; full popup behavior still needs validation inside Obsidian.
+
+---
+
 ## [1.3.4] — Obsidian Review Fix
 
 ### Fixed

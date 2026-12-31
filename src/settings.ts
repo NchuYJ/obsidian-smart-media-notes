@@ -29,8 +29,8 @@ export interface SmartMediaNotesSettings {
   showMobileTimestampRailPreview: boolean;
   timestampDisplayMode: string;
   subtitleOverlayFontSize: string; // small / medium / large / xlarge
-  dictationLoopCount: string;     // 听写重复次数: "0"=无限, 或 1/2/3/5
-  dictationLoopGap: string;       // 重复间隔(秒): "0.5" / "1" / "1.5" / "2"
+  dictationLoopCount: string;     // Dictation repetitions: "0" = unlimited, or 1/2/3/5.
+  dictationLoopGap: string;       // Gap between repetitions in seconds: "0.5" / "1" / "1.5" / "2".
   includeSubtitleWithTimestamp: boolean;
   timestampWithSubtitleTemplate: string;
   subtitleStorageFolder: string;

@@ -97,6 +97,44 @@ Open:
 
 The library keeps your saved media entries, timestamps, subtitles, RSS subscriptions, vault media folders, and desktop media folders together in one place.
 
+### Insert a full subtitle transcript into a note
+
+1. Add a `timestamp-url` block to the note, select a media URL/path, or open the media player.
+2. Place the cursor where the transcript should go and run `Insert subtitle transcript`.
+3. Click `Choose from vault` to search `.srt` / `.vtt` files by path, including subfolders, or use `Choose from device`.
+4. Switch to reading mode and click any subtitle sentence to open its media and jump to the corresponding time.
+
+Subtitles are inserted into a dedicated `smn-transcript` code block. In reading mode and Live Preview, it becomes a compact subtitle reader card. Newly imported cues flow into **one continuous paragraph**, independent of the theme's paragraph spacing. English text retains word spacing; Chinese cues join without extra spaces. The previous Markdown insertion setting has been removed; existing Markdown subtitle links still work.
+
+- Use the arrow beside the title to collapse or expand the card.
+- While the matching media plays in Smart Media Notes, the current sentence is highlighted automatically. Highlighting clears during subtitle gaps and when another media source is opened. This also works without importing subtitles into the player's subtitle browser. Synchronization requires playback-time feedback: external players and iframe players without time feedback (including Bilibili iframe mode) cannot synchronize highlighting.
+- Click a sentence, or focus it and press Enter/Space, to seek to its timestamp.
+- Click **Layout** to edit text and paragraph breaks. Insert a **blank line** to start a new paragraph; a single newline continues the current paragraph. You can also split one cue into multiple paragraphs while retaining its timestamp. Keep the source and time markers when editing.
+- Use the toolbar to change text size or copy the transcript, preserving your paragraph breaks.
+- In **reading mode**, VocabLab can mark saved words in the transcript and show their word-note popups. Word interactions remain available during playback and do not trigger sentence seeking. VocabLab's reader currently excludes Live Preview.
+
+The block stores the media source once and keeps each timestamp next to editable text:
+
+````markdown
+```smn-transcript
+source: "Videos/lesson.mp4"
+title: "Lesson transcript"
+
+[00:01.250 --> 00:04.000] The first sentence.
+[00:04.500 --> 00:08.000] The next sentence continues in the same paragraph.
+
+[00:09.000 --> 00:12.000] A blank line starts a new paragraph.
+```
+````
+
+New imports store both start and end times so highlighting respects subtitle gaps. Older `[timestamp]` markers remain supported: they stay active until the next cue starts, and the last cue stays active until the player closes or changes source. Millisecond timestamps are retained; playback precision depends on the player. You can also edit the block directly in source mode. If the block changes while the layout editor is open, saving is rejected to protect newer edits; reopen **Layout** to retry.
+
+To use the reader card with a previously inserted Markdown transcript, wrap its subtitle links in a `smn-transcript` code fence; this legacy format still ignores its old blank lines. Each such block must refer to one media source and contain only subtitle links, so unrelated note text is never discarded. Reimporting a subtitle file creates the current block format with paragraph support.
+
+The media source is saved in the code block or each Markdown sentence link. Selecting another video in the player does not change existing transcript links. Source selection prefers the selected URL/path, then the nearest preceding `timestamp-url` block (or the first block if the cursor is above all of them), then the active media. Vault paths are stored independently of temporary resource URLs, so links can reopen media after restarting Obsidian. Keep the media at the same path; local desktop paths require access to that file on the device.
+
+This command converts subtitle text directly into the note. Use `Import subtitle file for current media` separately when you also want the player overlay and subtitle browser; that dialog also supports `Choose from vault`.
+
 ## What It Can Do
 
 - Open media from web URLs, vault files, and desktop file paths
@@ -302,6 +340,7 @@ Main commands include:
 - `Convert selected time text to timestamp block`
 - `Open media library sidebar`
 - `Import subtitle file for current media`
+- `Insert subtitle transcript`
 - `Insert current subtitle with timestamp`
 - `Resolve direct URL with yt-dlp`
 - `Reconcile saved media collection`
@@ -354,6 +393,8 @@ For a guided walkthrough, see [TUTORIAL.md](./TUTORIAL.md).
 npm install
 npm run dev
 npm run build
+npm run check:english
+npm test
 ```
 
 Project structure:

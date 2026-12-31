@@ -27,6 +27,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check English text
+        run: npm run check:english
+
+      - name: Test
+        run: npm test
+
       - name: Build
         run: npm run build
 
