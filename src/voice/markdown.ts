@@ -12,16 +12,19 @@ export function voiceBlockToRemove(markdown: string, reference: string, section?
 /** Only actual voice-bar fences, never a sample inside a larger code fence. */
 export function voiceBlocks(markdown: string): VoiceBlock[] {
   const result: VoiceBlock[] = []; let fence = '', width = 0, start = 0, content = '', voice = false, offset = 0;
-  for (const line of markdown.split(/(?<=\n)/)) {
+  while (offset < markdown.length) {
+    const newline = markdown.indexOf('\n', offset);
+    const end = newline === -1 ? markdown.length : newline + 1;
+    const line = markdown.slice(offset, end);
     const marker = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?$/.exec(line);
     if (marker) {
       if (!fence) { fence = marker[1][0]; width = marker[1].length; voice = marker[2].trim() === 'voice-bar'; start = offset; content = ''; }
       else if (fence === marker[1][0] && marker[1].length >= width && !marker[2].trim()) {
-        if (voice && content.trim() && !content.trim().includes('\n')) result.push({ reference: content.trim(), start, end: offset + line.length });
+        if (voice && content.trim() && !content.trim().includes('\n')) result.push({ reference: content.trim(), start, end });
         fence = ''; voice = false;
       } else if (voice) content += line;
     } else if (fence && voice) content += line;
-    offset += line.length;
+    offset = end;
   }
   return result;
 }

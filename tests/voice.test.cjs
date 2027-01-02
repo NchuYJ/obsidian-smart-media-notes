@@ -108,6 +108,17 @@ test('Player deletion identifies just its source block and rejects ambiguous sta
   assert.throws(() => voiceBlockToRemove('Other content', ref), /changed/);
 });
 
+test('voice block removal preserves adjacent blocks across mixed line endings and EOF', () => {
+  const prefix = 'Original.\r\n\r\n';
+  const first = '```voice-bar\r\none.webm\r\n```\r\n';
+  const last = '~~~voice-bar\ntwo.webm\n~~~';
+  const text = prefix + first + last;
+  for (const [reference, expected] of [['one.webm', prefix + last], ['two.webm', prefix + first]]) {
+    const { start, end } = voiceBlockToRemove(text, reference);
+    assert.equal(text.slice(0, start) + text.slice(end), expected);
+  }
+});
+
 test('Legacy cleanup protects non-audio files, extensionless shared links, canvas references and read failures', async () => {
   const audio = new harness.obsidian.TFile('Audio/idea.webm'), note = new harness.obsidian.TFile('Other.md'), canvas = new harness.obsidian.TFile('Board.canvas');
   let cached = { links: [{ link: 'Audio/idea' }] }, canvasText = '', readable = true; const trashed = [];

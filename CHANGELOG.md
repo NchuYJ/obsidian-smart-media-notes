@@ -6,6 +6,10 @@ The project started on 2026-05-14 and was developed over two days of intensive i
 
 ---
 
+## [1.5.1] — January 2, 2027
+
+- Removed a regular expression in the voice note parser that could prevent the plugin from loading on iOS versions earlier than 16.4.
+
 ## [1.5.0] — January 2, 2027
 
 - Play HLS master playlists in the media player, including separate video and audio renditions. Improve startup, seeking, error reporting and cleanup.

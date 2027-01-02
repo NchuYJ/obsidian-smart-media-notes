@@ -1,6 +1,6 @@
 # Smart Media Notes
 
-[User guide](docs/user-guide.md) · [Guide in Chinese](docs/guide-zh.md) · [HLS playback and troubleshooting](docs/user-guide.md#playing-an-hls-link) · [Release 1.5.0](releases/1.5.0.md)
+[User guide](docs/user-guide.md) · [Guide in Chinese](docs/guide-zh.md) · [HLS playback and troubleshooting](docs/user-guide.md#playing-an-hls-link) · [Release 1.5.1](releases/1.5.1.md)
 
 Open a video, mark the moments you want to revisit and turn subtitles into a searchable reading note. The same library organizes audio, books and annotations. For a direct `.m3u8` link, use **Open media player** or a `timestamp-url` block. The player handles the playlist and its audio tracks.
 
