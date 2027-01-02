@@ -2,12 +2,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Module = require('node:module');
 const { transformSync } = require('esbuild');
+const { StateField, StateEffect } = require('@codemirror/state');
 
-function createHarness() {
+function createHarness(modules = {}) {
+  const setLivePreview = StateEffect.define();
   const notices = [];
   const openedModals = [];
   class Component {
     constructor(containerEl) { this.containerEl = containerEl; this.cleanups = []; }
+    register(cleanup) { this.cleanups.push(cleanup); }
     registerDomEvent(el, type, listener) {
       el.addEventListener(type, listener);
       this.cleanups.push(() => el.removeEventListener(type, listener));
@@ -22,6 +25,7 @@ function createHarness() {
       this.basename = this.name.slice(0, -this.extension.length - 1);
     }
   }
+  class TFolder { constructor(path) { this.path = path; this.children = []; } }
   class Modal extends Component {
     constructor(app) { super(); this.app = app; }
     open() { openedModals.push(this); }
@@ -33,9 +37,15 @@ function createHarness() {
   const obsidian = {
     Plugin: Component, PluginSettingTab: Component, MarkdownRenderChild: Component,
     ItemView: Component, MarkdownView: Component, Modal, FuzzySuggestModal,
-    TFile, Platform: { isMobileApp: false },
+    TFile, TFolder, Platform: { isMobileApp: false, isDesktopApp: true },
     Notice: class { constructor(message) { notices.push(message); } },
     normalizePath: (value) => value.replace(/\\/g, '/'),
+    setLivePreview,
+    editorLivePreviewField: StateField.define({ create: () => false, update: (value, transaction) => {
+      for (const effect of transaction.effects) if (effect.is(setLivePreview)) value = effect.value;
+      return value;
+    } }),
+    setIcon: (el, name) => { el.setAttribute('data-icon', name); },
   };
   const cache = new Map();
   function load(relativePath) {
@@ -50,6 +60,7 @@ function createHarness() {
     mod.paths = Module._nodeModulePaths(path.dirname(filename));
     const nativeRequire = Module.createRequire(filename);
     mod.require = (name) => {
+      if (Object.hasOwn(modules, name)) return modules[name];
       if (name === 'obsidian') return obsidian;
       if (!name.startsWith('.')) return nativeRequire(name);
       const base = path.resolve(path.dirname(filename), name);

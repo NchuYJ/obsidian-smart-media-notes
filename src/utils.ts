@@ -70,11 +70,6 @@ export function getVideoFormats(): string[] {
   return _currentVideoFormats.split(",");
 }
 
-/** Get the current audio format list as a string array */
-export function getAudioFormats(): string[] {
-  return _currentAudioFormats.split(",");
-}
-
 /** Check whether a URL or path points to an audio file. */
 export function isAudioFile(url: string): boolean {
   return AUDIO_EXTENSIONS_RE.test(url);
@@ -270,7 +265,7 @@ export function parseTimestampToSeconds(value: string): number | null {
   return ss < 60 && (parts.length === 2 || mm < 60) && Number.isFinite(seconds) ? seconds : null;
 }
 
-export function parseSubtitleFile(content: string, fileName?: string): SubtitleCue[] {
+export function parseSubtitleFile(content: string): SubtitleCue[] {
   const normalized = content.replace(/\r/g, "").trim();
   if (!normalized) return [];
 

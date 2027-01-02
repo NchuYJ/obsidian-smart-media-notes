@@ -1,3 +1,6 @@
+import { bilibiliMode, playbackTracks, trackModes, type PlaybackOverride, type SavedTracks, type TrackMode } from './media/playback';
+import { extractionFailure } from './media/diagnostics';
+import { YTDLP_BASE_ARGS, ytdlpArgs, ytdlpSite } from './media/ytdlp';
 import {
   App,
   Editor,
@@ -8,11 +11,16 @@ import {
   Plugin,
   Platform,
   WorkspaceLeaf,
-  MarkdownPostProcessorContext,
   normalizePath,
   requestUrl,
   TFile,
 } from "obsidian";
+import { noteSubhead } from './notes/heading';
+import type { PlayerHandle } from './media/player';
+import type { StreamInfo } from './media/splitStreams';
+import { chooseFormat, formatMenu, linkExpiry, type DirectUrlCandidate, type FormatMenu } from './media/directFormats';
+import { restorePluginSettings, type PersistedSettingsData } from './storage/pluginSettings';
+import { PodcastModal } from './view/PodcastModal';
 
 import {
   SmartMediaNotesSettings,
@@ -20,7 +28,8 @@ import {
   TimestampPluginSettingTab,
   TimestampEntry,
 } from "./settings";
-import { VideoView, MediaLibraryView, VIDEO_VIEW, LIBRARY_VIEW } from "./view/VideoView";
+import { VideoView, VIDEO_VIEW, type VideoEphemeralState } from "./view/VideoView";
+import { MediaLibraryView, LIBRARY_VIEW } from "./library/MediaLibraryView";
 import { resolveBilibiliSource } from "./media/bilibiliResolver";
 import { parseTranscriptTarget, TRANSCRIPT_ACTION, TRANSCRIPT_LINK_PREFIX } from "./subtitles/transcript";
 import { buildTranscriptBlock, parseTranscriptBlock, TRANSCRIPT_BLOCK_LANGUAGE } from "./subtitles/transcriptBlock";
@@ -31,6 +40,11 @@ import { TranscriptBlock } from "./view/TranscriptBlock";
 import { TranscriptLinks } from "./view/TranscriptLinks";
 import { SubtitleTranscriptModal } from "./view/SubtitleTranscriptModal";
 import { VaultSubtitleModal } from "./view/VaultSubtitleModal";
+import { registerBookImport } from "./documents/integration";
+import { registerVoice, VoiceLibrary } from "./voice/integration";
+import { registerBookReading } from "./documents/reading";
+import { registerNoteAttachments } from "./notes/attachments";
+import { registerBookAnnotationAttachments } from "./notes/bookAttachments";
 import {
   formatSecondsAsTimestamp,
   parseTimestampToSeconds,
@@ -42,6 +56,7 @@ import {
   isBilibiliUrl,
   MEDIA_EXTENSIONS,
   isAudioFile,
+  isHlsUrl,
   setMediaFormats,
   getVideoFormats,
   compareDictation,
@@ -56,56 +71,19 @@ import {
   toExternalTimestampUrl,
 } from "./utils";
 
-interface PlayerHandle {
-  seekTo(seconds: number): void;
-  getCurrentTime(): number;
-  props?: {
-    playing?: boolean;
-  };
-}
-
-interface VideoEphemeralState {
-  url: string;
-  setupPlayer: (player: PlayerHandle, setPlaying: (playing: boolean) => void) => void;
-  setupError: (err: string) => void;
-  saveTimeOnUnload: () => Promise<void>;
-  start: number;
-  subtitles: SubtitleCue[];
-  onSubtitleChange: (cue: SubtitleCue | null) => void;
-  onPlaybackTimeChange?: (seconds: number) => void;
-  showSubtitleOverlay: boolean;
-  showSubtitleBrowser: boolean;
-  subtitleOverlayFontSize?: string;
-  dictationMode?: boolean;
-  dictationLoopCount?: number;
-  dictationLoopGap?: number;
-  playlist?: { files: TFile[]; currentIndex: number } | null;
-  onNavigatePlaylist?: (file: TFile) => Promise<void>;
-  isAudio?: boolean;
-  forceNativePlayer?: boolean;
-}
-
-interface PersistedSettingsData extends Partial<SmartMediaNotesSettings> {
-  urlStartTimeMap?: Record<string, number>;
-  youtubeDirectPlayback?: boolean;
-  youtubeDlpPath?: string;
-}
-
 interface SubtitleIndexData {
   version: number;
   subtitleFileMap: Record<string, string>;
 }
 
-interface DirectUrlEntry {
+interface DirectUrlEntry extends SavedTracks {
   originalUrl: string;
-  directUrl: string;
   title?: string;
   extractor?: string;
-  mediaKind?: "video" | "audio" | "hls";
   resolvedAt: number;
-  expiresAt: number;
   invalidatedAt?: number;
   invalidReason?: string;
+  format?: { videoId: string; audioId?: string; label: string };
 }
 
 interface DirectUrlMapData {
@@ -113,41 +91,7 @@ interface DirectUrlMapData {
   entries: Record<string, DirectUrlEntry>;
 }
 
-interface YtdlpFormat {
-  url?: string;
-  ext?: string;
-  protocol?: string;
-  format_id?: string;
-  format_note?: string;
-  vcodec?: string;
-  acodec?: string;
-  width?: number;
-  height?: number;
-  tbr?: number;
-  filesize?: number;
-  filesize_approx?: number;
-}
 
-interface YtdlpInfo {
-  url?: string;
-  title?: string;
-  extractor?: string;
-  ext?: string;
-  protocol?: string;
-  vcodec?: string;
-  acodec?: string;
-  width?: number;
-  height?: number;
-  requested_downloads?: YtdlpFormat[];
-  formats?: YtdlpFormat[];
-}
-
-interface DirectUrlCandidate {
-  url: string;
-  mediaKind: "video" | "audio" | "hls";
-}
-
-type YtdlpQuality = "auto" | "best" | "1080" | "720" | "480" | "360";
 
 interface SubtitleReferenceIndex {
   keys: Set<string>;
@@ -192,7 +136,7 @@ interface NodeChildProcess {
   execFile(
     file: string,
     args: string[],
-    options: { timeout?: number; maxBuffer?: number },
+    options: { timeout?: number; maxBuffer?: number; windowsHide?: boolean },
     callback: (error: unknown, stdout: string, stderr: string) => void,
   ): void;
 }
@@ -238,11 +182,11 @@ export default class SmartMediaNotesPlugin extends Plugin {
   currentSubtitle: SubtitleCue | null = null;
   readonly transcriptPlayback = new TranscriptPlayback();
   directUrlMap: Record<string, DirectUrlEntry> = {};
+  private directFormats = new Map<string, FormatMenu>();
+  private directUrlResolutions?: Map<string, Promise<void>>;
   editor: Editor | null = null;
-  mediaRecorder: MediaRecorder | null = null;
-  recordedChunks: Blob[] = [];
+  readonly voiceLibrary = new VoiceLibrary(this);
 
-  // Dictation mode
   dictationMode: boolean = false;
   dictationLoopTimer: number | null = null;
 
@@ -278,6 +222,8 @@ export default class SmartMediaNotesPlugin extends Plugin {
     );
 
     await this.loadSettings();
+
+    registerBookImport(this);
 
     this.registerMarkdownCodeBlockProcessor(TRANSCRIPT_BLOCK_LANGUAGE, (source, el, ctx) => {
       const data = parseTranscriptBlock(source);
@@ -318,7 +264,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
         await this.reconcileSubtitleIndex();
       },
     });
-    this.addCommand({
+    if (!Platform.isMobileApp) this.addCommand({
       id: "resolve-direct-url-with-ytdlp",
       name: "Resolve direct URL with yt-dlp",
       icon: "link",
@@ -329,6 +275,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
           return;
         }
         await this.resolveAndSaveDirectUrl(targetUrl);
+        await this.refreshLibraryView();
       },
     });
     this.addCommand({
@@ -362,15 +309,10 @@ export default class SmartMediaNotesPlugin extends Plugin {
             cls: "smn-dynamic-btn smn-timestamp-node-btn",
           });
           this.renderTimestampButtonLabel(button, entry);
-          button.style.setProperty(
-            "--smn-btn-bg",
-            this.settings.timestampColor,
-          );
-          button.style.setProperty(
-            "--smn-btn-color",
-            this.settings.timestampTextColor,
-          );
-          div.appendChild(button);
+          button.setCssProps({
+            "--smn-btn-bg": this.settings.timestampColor,
+            "--smn-btn-color": this.settings.timestampTextColor,
+          });
           button.addEventListener("click", () => this.seekToTimestamp(entry.seconds));
           const externalUrl = toExternalTimestampUrl(
             this.currentUrlKey || this.currentUrl || "",
@@ -392,74 +334,28 @@ export default class SmartMediaNotesPlugin extends Plugin {
         const raw = p.url;
         const alias = p.alias;
         const resolved = this.resolveMediaUrl(raw);
-        if (resolved) {
-          const div = el.createEl("div");
-          const button = div.createEl("button");
-          const resolvedDisplay = resolved.displayPath;
-          const displayRaw = alias || resolvedDisplay;
-          const display =
-            displayRaw.length > 55
-              ? displayRaw.slice(0, 52) + "..."
-              : displayRaw;
-          button.innerText = display;
-          button.title = alias ? alias + "\n" + resolvedDisplay : resolvedDisplay;
-          button.addClass("smn-timestamp-url-btn");
-          button.addClass("smn-dynamic-btn");
-          button.style.setProperty("--smn-btn-bg", this.settings.urlColor);
-          button.style.setProperty(
-            "--smn-btn-color",
-            this.settings.urlTextColor,
-          );
+        const podcast = !resolved && this.isPodcastUrl(raw);
+        if (resolved || podcast || /^https?:\/\//i.test(raw)) {
+          const path = resolved?.displayPath || raw;
+          const label = alias || path;
+          const button = el.createDiv().createEl("button", {
+            cls: "smn-dynamic-btn smn-timestamp-url-btn",
+            text: (podcast ? "🎙 " : "") + (label.length > 55 ? label.slice(0, 52) + "..." : label),
+            title: alias ? alias + "\n" + path : path,
+          });
+          button.setCssProps({
+            "--smn-btn-bg": this.settings.urlColor,
+            "--smn-btn-color": this.settings.urlTextColor,
+          });
           button.addEventListener("click", () => {
-            void this.activateView(
-              resolved.playableUrl,
-              this.editor,
-              resolved.isVaultFile ? resolved.vaultFile : null,
-              {
-                alias,
-                sourceUrl: raw,
-                displayPath: resolved.displayPath,
-              },
-            );
+            if (podcast) {
+              new PodcastModal(this.app, this, raw, this.editor).open();
+              return;
+            }
+            void this.activateView(resolved?.playableUrl || raw, this.editor,
+              resolved?.isVaultFile ? resolved.vaultFile : null,
+              { alias, sourceUrl: raw, displayPath: path });
           });
-          div.appendChild(button);
-        } else if (this.isPodcastUrl(raw)) {
-          const div = el.createEl("div");
-          const button = div.createEl("button", {
-            cls: "smn-dynamic-btn",
-          });
-          button.innerText = "🎙 " + raw;
-          button.style.setProperty("--smn-btn-bg", this.settings.urlColor);
-          button.style.setProperty(
-            "--smn-btn-color",
-            this.settings.urlTextColor,
-          );
-          button.addEventListener("click", () => {
-            new PodcastModal(this.app, this, raw, this.editor).open();
-          });
-          div.appendChild(button);
-        } else if (/^https?:\/\//i.test(raw)) {
-          // Fallback: pass HTTP/HTTPS URLs directly to the player (YouTube, streams, etc.).
-          const div = el.createEl("div");
-          const button = div.createEl("button");
-          const display = alias || raw.length > 55 ? (alias || raw).length > 55 ? (alias || raw).slice(0, 52) + "..." : (alias || raw) : raw;
-          button.innerText = display;
-          button.title = alias ? alias + "\n" + raw : raw;
-          button.addClass("smn-timestamp-url-btn");
-          button.addClass("smn-dynamic-btn");
-          button.style.setProperty("--smn-btn-bg", this.settings.urlColor);
-          button.style.setProperty(
-            "--smn-btn-color",
-            this.settings.urlTextColor,
-          );
-          button.addEventListener("click", () => {
-            void this.activateView(raw, this.editor, null, {
-              alias,
-              sourceUrl: raw,
-              displayPath: raw,
-            });
-          });
-          div.appendChild(button);
         } else {
           if (this.editor) {
             this.editor.replaceSelection(
@@ -470,162 +366,10 @@ export default class SmartMediaNotesPlugin extends Plugin {
       },
     );
 
-    // voice-bar code block processor
-        this.registerMarkdownCodeBlockProcessor(
-      "voice-bar",
-      (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) => {
-        const filePath = source.trim();
-        if (!filePath) return;
-        const file = this.app.vault.getAbstractFileByPath(filePath);
-        if (!file) {
-          el.createEl("span", {
-            text: `(missing: ${filePath})`,
-            style: { color: "var(--text-error)", fontSize: "12px" },
-          });
-          return;
-        }
-
-        // Compact voice bar with duration display
-        const container = el.createEl("div", { cls: "smn-voice-bar" });
-
-        // Play/pause button
-        const playBtn = container.createEl("span", {
-          text: "\u25B6",
-          cls: "smn-voice-bar-play",
-        });
-
-        // Waveform bars (shorter, fewer, cleaner)
-        const waveContainer = container.createEl("div", {
-          cls: "smn-voice-bar-wave",
-        });
-
-        const barCount = 14;
-        for (let i = 0; i < barCount; i++) {
-          const h =
-            2 + Math.abs(Math.sin(i * 0.85 + 1.5) * 10 + Math.sin(i * 1.7) * 3);
-          const bar = waveContainer.createEl("div", {
-            cls: "smn-voice-bar-wave-bar idle",
-          });
-          bar.setCssProps({ height: `${Math.round(h)}px` });
-        }
-
-        // Duration label (mm:ss)
-        const durationSpan = container.createEl("span", {
-          cls: "smn-voice-bar-duration",
-        });
-        durationSpan.textContent = "--:--";
-
-        // Current time label (shown during playback)
-        const currentSpan = container.createEl("span", {
-          cls: "smn-voice-bar-current is-hidden",
-        });
-
-        // Delete button
-        const deleteBtn = container.createEl("span", {
-          text: "\u00D7",
-          title: "Delete voice recording",
-          cls: "smn-voice-bar-delete",
-        });
-        deleteBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          e.preventDefault();
-          void (async () => {
-            await this.app.fileManager.trashFile(file);
-            const noteFile = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
-            if (noteFile instanceof TFile) {
-              try {
-                const content = await this.app.vault.read(noteFile);
-                const escaped = filePath.replace(
-                  /[.*+?${}()|[\]\\]/g,
-                  "\\$&",
-                );
-                const regex = new RegExp(
-                  "```voice-bar\\n" + escaped + "\\n```\\n?",
-                  "g",
-                );
-                const newContent = content.replace(regex, "");
-                await this.app.vault.modify(noteFile, newContent);
-              } catch {
-                // ignore
-              }
-            }
-            new Notice("Voice recording deleted.");
-          })();
-        });
-
-        // Hidden audio element
-        const audio = container.createEl("audio", {
-          attr: {
-            src: this.app.vault.getResourcePath(file),
-          },
-          cls: "smn-hidden-audio",
-        });
-
-        let playing = false;
-
-        // Format seconds to mm:ss
-        function fmtSec(sec: number): string {
-          const m = Math.floor(sec / 60);
-          const s = Math.floor(sec % 60);
-          return m + ":" + (s < 10 ? "0" : "") + s;
-        }
-
-        // Show total duration once loaded (with fallback events)
-        function updateDuration() {
-          if (audio.duration && isFinite(audio.duration) && audio.duration > 0) {
-            durationSpan.textContent = fmtSec(audio.duration);
-          }
-        }
-        audio.addEventListener("loadedmetadata", updateDuration);
-        audio.addEventListener("durationchange", updateDuration);
-        audio.addEventListener("canplay", updateDuration);
-        window.setTimeout(updateDuration, 500);
-
-        audio.addEventListener("timeupdate", () => {
-          if (audio.duration) {
-            // Hide the static duration label during playback, show countdown
-            durationSpan.toggleClass("is-hidden", true);
-            const remain = audio.duration - audio.currentTime;
-            currentSpan.textContent = "-" + fmtSec(remain);
-            currentSpan.toggleClass("is-hidden", false);
-
-            const pct = audio.currentTime / audio.duration;
-            const bars = waveContainer.querySelectorAll("div");
-            const litCount = Math.round(pct * bars.length);
-            bars.forEach((bar, i) => {
-              const b = bar as HTMLElement;
-              b.toggleClass("active", i < litCount);
-              b.toggleClass("idle", i >= litCount);
-            });
-          }
-        });
-
-        audio.addEventListener("ended", () => {
-          playing = false;
-          playBtn.textContent = "\u25B6";
-          currentSpan.toggleClass("is-hidden", true);
-          durationSpan.toggleClass("is-hidden", false);
-          const bars = waveContainer.querySelectorAll("div");
-          bars.forEach((bar) => {
-            bar.removeClass("active");
-            bar.addClass("idle");
-          });
-        });
-
-        // Toggle play/pause on click
-        container.addEventListener("click", () => {
-          if (playing) {
-            audio.pause();
-            playing = false;
-            playBtn.textContent = "\u25B6";
-          } else {
-            audio.play().catch(() => {});
-            playing = true;
-            playBtn.textContent = "\u23F8";
-          }
-        });
-      },
-    );
+    registerVoice(this);
+    registerBookReading(this);
+    registerNoteAttachments(this);
+    registerBookAnnotationAttachments(this);
 
     // Commands
     this.addCommand({
@@ -680,7 +424,6 @@ export default class SmartMediaNotesPlugin extends Plugin {
           this.editor = editor;
           new PodcastModal(this.app, this, selectedUrl, editor).open();
         } else if (/^https?:\/\//i.test(selectedUrl)) {
-          // Fallback: pass HTTP/HTTPS URLs directly to the player (YouTube, streams, etc.).
           void this.activateView(selectedUrl, editor, null, {
             alias: selectedAlias,
             sourceUrl: selectedUrl,
@@ -882,7 +625,6 @@ export default class SmartMediaNotesPlugin extends Plugin {
       },
     });
 
-    // ---- Dictation commands ----
     this.addCommand({
       id: "toggle-dictation",
       name: "Toggle dictation mode",
@@ -892,7 +634,6 @@ export default class SmartMediaNotesPlugin extends Plugin {
         if (!this.dictationMode) {
           this.stopDictationLoop();
         }
-        // Refresh every player view to update the UI.
         const leaves = this.app.workspace.getLeavesOfType(VIDEO_VIEW);
         leaves.forEach((leaf) => {
           if (leaf.view instanceof VideoView && leaf.view.currentEphemeralState) {
@@ -986,9 +727,6 @@ export default class SmartMediaNotesPlugin extends Plugin {
     this.currentMediaVaultFile = null;
     this.clearMobileTimestampRail();
     this.currentSubtitle = null;
-    if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
-      this.mediaRecorder.stop();
-    }
   }
 
   // ---- Dictation mode helpers ----
@@ -1017,7 +755,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
         ".m4b": "audio/mp4",
       };
       const mime = mimeMap[ext] || "application/octet-stream";
-      const blob = new Blob([buffer], { type: mime });
+      const blob = new Blob([new Uint8Array(buffer)], { type: mime });
       return URL.createObjectURL(blob);
     } catch {
       // fs not available
@@ -1102,7 +840,6 @@ export default class SmartMediaNotesPlugin extends Plugin {
     const legacyCached = this.settings.subtitleLibrary[url];
     if (legacyCached && legacyCached.length) return legacyCached;
 
-    // Try both subtitleFileMap keys and load subtitles from a vault file.
     let mappedPath = "";
     for (const key of aliasKeys) {
       mappedPath = this.settings.subtitleFileMap[key];
@@ -1112,9 +849,8 @@ export default class SmartMediaNotesPlugin extends Plugin {
       try {
         if (await this.app.vault.adapter.exists(mappedPath)) {
           const content = await this.app.vault.adapter.read(mappedPath);
-          const cues = parseSubtitleFile(content, mappedPath);
+      const cues = parseSubtitleFile(content);
           if (cues.length) {
-            // Cache in memory without writing to data.json.
             this.settings.subtitleLibrary[stableKey] = cues;
             return cues;
           }
@@ -1227,7 +963,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       new Notice("Open this media from a vault file, a saved local path, or a web URL before inserting linked text.");
       return false;
     }
-    const transcript = buildTranscriptBlock(parseSubtitleFile(content, fileName), source, fileName.replace(/\.[^.]+$/, ""));
+    const transcript = buildTranscriptBlock(parseSubtitleFile(content), source, fileName.replace(/\.[^.]+$/, ""));
     if (!transcript) {
       new Notice("No valid subtitle text was found. Choose an SRT or VTT file with valid time ranges.");
       return false;
@@ -1320,7 +1056,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       return { playableUrl: trimmed, displayPath: trimmed, isVaultFile: false };
     }
     const file = this.app.vault.getAbstractFileByPath(trimmed);
-    if (file && MEDIA_EXTENSIONS.includes(file.extension.toLowerCase())) {
+    if (file instanceof TFile && MEDIA_EXTENSIONS.includes(file.extension.toLowerCase())) {
       try {
         const resourceUrl = this.app.vault.getResourcePath(file);
         return {
@@ -1461,6 +1197,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
   private getDirectEntryRank(sourceKey: string, entry?: DirectUrlEntry | null): number {
     if (!entry?.directUrl) return -100;
     if (this.isDirectEntryInvalid(entry)) return -50;
+    if (playbackTracks(entry).expiresAt <= Date.now()) return -40;
     if (this.isUnsupportedDirectUrlForSource(sourceKey, entry.directUrl)) return -20;
     if (this.isAudioOnlyDirectEntry(entry)) return -10;
 
@@ -1487,7 +1224,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
 
     const currentRank = this.getDirectEntryRank(sourceKey, current);
     const incomingRank = this.getDirectEntryRank(sourceKey, incoming);
-    if (incomingRank !== currentRank) {
+    if (incomingRank !== currentRank && Math.min(incomingRank, currentRank) < 0) {
       return incomingRank > currentRank ? incoming : current;
     }
 
@@ -1497,8 +1234,9 @@ export default class SmartMediaNotesPlugin extends Plugin {
       return incomingResolvedAt > currentResolvedAt ? incoming : current;
     }
 
-    const currentExpiresAt = current.expiresAt || 0;
-    const incomingExpiresAt = incoming.expiresAt || 0;
+    if (incomingRank !== currentRank) return incomingRank > currentRank ? incoming : current;
+    const currentExpiresAt = playbackTracks(current).expiresAt || 0;
+    const incomingExpiresAt = playbackTracks(incoming).expiresAt || 0;
     if (incomingExpiresAt !== currentExpiresAt) {
       return incomingExpiresAt > currentExpiresAt ? incoming : current;
     }
@@ -1559,14 +1297,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
   }
 
   getDirectUrlExpiry(directUrl: string): number {
-    try {
-      const expire = new URL(directUrl).searchParams.get("expire");
-      const seconds = expire ? Number(expire) : 0;
-      if (seconds > 0) return Math.max(Date.now(), seconds * 1000 - 5 * 60 * 1000);
-    } catch {
-      // Fall through to a conservative default.
-    }
-    return Date.now() + 6 * 60 * 60 * 1000;
+    return linkExpiry(directUrl);
   }
 
   private isLikelyHlsDirectUrl(value?: string): boolean {
@@ -1577,7 +1308,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
 
   private isUnsupportedDirectUrlForSource(sourceUrl: string, directUrl: string): boolean {
     // YouTube HLS manifests do not allow app://obsidian.md CORS access.
-    // Only progressive single-file URLs are useful for YouTube direct playback.
+    // Use ready-to-play HTTP files (combined or a video/audio pair), not HLS.
     return isYouTubeUrl(sourceUrl) && this.isLikelyHlsDirectUrl(directUrl);
   }
 
@@ -1587,6 +1318,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
   }
 
   private isAudioOnlyDirectEntry(entry: DirectUrlEntry): boolean {
+    if (entry.trackMode === "audio") return false;
     return entry.mediaKind === "audio" ||
       (!entry.mediaKind && this.isLikelyAudioDirectUrl(entry.directUrl));
   }
@@ -1600,12 +1332,15 @@ export default class SmartMediaNotesPlugin extends Plugin {
     url: string,
     aliases: Array<string | null | undefined> = [],
     reason?: string,
+    failed?: DirectUrlEntry,
   ): Promise<void> {
     const keys = this.getDirectUrlLookupKeys(url, ...aliases);
     let changed = false;
     keys.forEach((key) => {
       const entry = this.directUrlMap[key];
       if (!entry?.directUrl) return;
+      if (failed && (entry.directUrl !== failed.directUrl || entry.audioUrl !== failed.audioUrl ||
+          entry.resolvedAt !== failed.resolvedAt || entry.trackMode !== failed.trackMode)) return;
       entry.invalidatedAt = Date.now();
       entry.invalidReason = reason || "Playback failed in this Obsidian environment.";
       changed = true;
@@ -1628,15 +1363,35 @@ export default class SmartMediaNotesPlugin extends Plugin {
   getValidDirectUrl(url: string, ...aliases: Array<string | null | undefined>): string {
     const entry = this.getDirectUrlEntry(url, ...aliases);
     if (!entry?.directUrl) return "";
-    if (this.isUnsupportedDirectUrlForSource(url, entry.directUrl)) return "";
+    const { url: primary, companion, expiresAt } = playbackTracks(entry);
+    if (this.isUnsupportedDirectUrlForSource(url, primary)) return "";
     if (this.isAudioOnlyDirectEntry(entry) && !isAudioFile(url)) return "";
     if (entry.invalidatedAt) return "";
-    return entry.directUrl;
+    if (expiresAt <= Date.now()) return "";
+    if (![primary, companion].every(link => !link || /^https?:\/\//i.test(link))) return "";
+    return primary;
+  }
+
+  getTrackMode(url: string): TrackMode | undefined {
+    const entry = this.getDirectUrlEntry(url);
+    return entry?.audioUrl ? entry.trackMode ?? 'both' : undefined;
+  }
+
+  async selectTrackMode(url: string, mode: TrackMode): Promise<void> {
+    const key = this.getDirectUrlLookupKeys(url).find(k => this.directUrlMap[k]?.audioUrl);
+    if (!key || !Object.prototype.hasOwnProperty.call(trackModes, mode)) throw Error('Refresh the tracks on desktop.');
+    const previous = this.directUrlMap[key];
+    const next = { ...previous, trackMode: mode, invalidatedAt: undefined, invalidReason: undefined };
+    if (playbackTracks(next).expiresAt <= Date.now()) throw Error('Track expired. Refresh on desktop.');
+    this.directUrlMap[key] = next;
+    try { await this.saveDirectUrlMapToVault(); }
+    catch (error) { this.directUrlMap[key] = previous; throw error; }
   }
 
   getDirectUrlStatus(url: string, ...aliases: Array<string | null | undefined>): { state: "ready" | "expired" | "missing"; label: string } {
     const entry = this.getDirectUrlEntry(url, ...aliases);
     if (!entry?.directUrl) return { state: "missing", label: "Direct URL not resolved" };
+    if (playbackTracks(entry).expiresAt <= Date.now()) return { state: "expired", label: "Direct URLs expired; resolve again on desktop" };
     if (this.isUnsupportedDirectUrlForSource(url, entry.directUrl)) {
       return {
         state: "expired",
@@ -1655,156 +1410,36 @@ export default class SmartMediaNotesPlugin extends Plugin {
         label: entry.invalidReason || "Direct URL marked invalid after playback failure",
       };
     }
-    return { state: "ready", label: "Direct URL ready" };
+    const mode = this.getTrackMode(url);
+    return { state: "ready", label: mode ? trackModes[mode] : entry.format?.label || "Direct URL ready" };
   }
 
-  private isBrowserPlayableDirectUrl(value: string | undefined, sourceUrl: string): boolean {
-    if (!value || !/^https?:\/\//i.test(value)) return false;
-    if (this.isUnsupportedDirectUrlForSource(sourceUrl, value)) return false;
-    return true;
-  }
-
-  private scoreYtdlpFormat(format: YtdlpFormat, sourceUrl: string): number {
-    const url = format.url || "";
-    if (!this.isBrowserPlayableDirectUrl(url, sourceUrl)) return -1;
-    const ext = (format.ext || "").toLowerCase();
-    const protocol = (format.protocol || "").toLowerCase();
-    const hasVideo = Boolean(format.vcodec && format.vcodec !== "none");
-    const hasAudio = Boolean(format.acodec && format.acodec !== "none");
-    const hasVideoEvidence =
-      hasVideo ||
-      Boolean(format.width) ||
-      Boolean(format.height) ||
-      /\.(mp4|m4v|webm|mov|m3u8)(?:[/?#]|$)/i.test(url) ||
-      protocol.includes("m3u8");
-    const hasAudioEvidence =
-      hasAudio ||
-      this.isLikelyAudioDirectUrl(url) ||
-      ext === "m4a" ||
-      ext === "mp3";
-    if (!isAudioFile(sourceUrl) && !hasVideoEvidence) return -1;
-    if (!isAudioFile(sourceUrl) && hasAudioEvidence && !hasVideoEvidence) return -1;
-    if (format.vcodec && format.acodec && (!hasVideo || !hasAudio)) return -1;
-    if (isYouTubeUrl(sourceUrl) && (protocol.includes("m3u8") || ext === "m3u8")) {
-      return -1;
+  getDirectFormats(url: string) {
+    const key = this.getDirectUrlKey(url);
+    const menu = this.directFormats?.get(key);
+    const entry = this.directUrlMap[key];
+    if (!menu || !entry) return null;
+    const now = Date.now();
+    const audio = menu.audio.filter(item => item.expires > now);
+    const videos = menu.videos.filter(item => item.expires > now && (item.kind !== 'split' || audio.length));
+    if (!videos.length) {
+      this.directFormats.delete(key);
+      return null;
     }
-    const height = format.height || 0;
-    const bitrate = format.tbr || 0;
-    const hasKnownContainer =
-      ["mp4", "m4v", "webm", "mov", "m3u8"].includes(ext) ||
-      /\.(mp4|m4v|webm|mov|m3u8)(?:[/?#]|$)/i.test(url) ||
-      protocol.includes("m3u8") ||
-      protocol === "https" ||
-      protocol === "http";
-    let score = 0;
-    if (!hasKnownContainer) score -= 300;
-    if (hasVideo && hasAudio) score += 1000;
-    if (hasVideo && !hasAudio) score -= 800;
-    if (!hasVideo && hasAudio) score -= 900;
-    if (ext === "mp4" || ext === "m4v") score += 500;
-    if (ext === "webm") score += 260;
-    if (ext === "m3u8") score += 230;
-    if (protocol.includes("m3u8") || /\.m3u8(?:[/?#]|$)/i.test(url)) score += 210;
-    if (protocol.includes("dash") || ext === "mpd") score -= 600;
-    if (height) score += Math.min(height, 1080);
-    if (bitrate) score += Math.min(bitrate, 4000) / 10;
-    return score;
+    const selected = videos.findIndex(item => item.url === entry.directUrl);
+    const sound = audio.findIndex(item => item.url === entry.audioUrl);
+    return { videos, audio, selected, sound };
   }
 
-  private getYtdlpMediaKind(format: YtdlpFormat): "video" | "audio" | "hls" {
-    const url = format.url || "";
-    const ext = (format.ext || "").toLowerCase();
-    const protocol = (format.protocol || "").toLowerCase();
-    if (protocol.includes("m3u8") || ext === "m3u8" || this.isLikelyHlsDirectUrl(url)) {
-      return "hls";
-    }
-    if (
-      format.vcodec === "none" ||
-      (!format.vcodec && !format.width && !format.height && this.isLikelyAudioDirectUrl(url))
-    ) {
-      return "audio";
-    }
-    return "video";
+  async selectDirectFormat(url: string, video: string, audio?: string): Promise<void> {
+    const menu = this.getDirectFormats(url);
+    const selection = menu && chooseFormat(menu, menu.videos.findIndex(item => item.url === video),
+      audio ? menu.audio.findIndex(item => item.url === audio) : 0);
+    if (!selection) throw new Error('Refresh the formats and try again.');
+    const current = this.directUrlMap[this.getDirectUrlKey(url)];
+    await this.saveDirectUrlCandidate(url, selection.candidate,
+      { title: current.title, extractor: current.extractor }, selection);
   }
-
-  private pickBestBrowserPlayableFormat(
-    formats: YtdlpFormat[],
-    sourceUrl: string,
-  ): YtdlpFormat | null {
-    const ranked = formats
-      .filter((item) => Boolean(item.url))
-      .map((format) => ({ format, score: this.scoreYtdlpFormat(format, sourceUrl) }))
-      .filter((item) => item.score >= 0)
-      .sort((a, b) => b.score - a.score);
-    return ranked[0]?.format || null;
-  }
-
-  private getYtdlpPrimaryFormats(info: YtdlpInfo): YtdlpFormat[] {
-    return [
-      {
-        url: info.url,
-        ext: info.ext,
-        protocol: info.protocol,
-        vcodec: info.vcodec,
-        acodec: info.acodec,
-        width: info.width,
-        height: info.height,
-      },
-      ...(info.requested_downloads || []),
-    ];
-  }
-
-  private pickBrowserPlayableDirectUrl(info: YtdlpInfo, sourceUrl: string): DirectUrlCandidate | null {
-    const requested = this.pickBestBrowserPlayableFormat(
-      this.getYtdlpPrimaryFormats(info),
-      sourceUrl,
-    );
-    const best =
-      requested ||
-      this.pickBestBrowserPlayableFormat(
-        [
-          ...this.getYtdlpPrimaryFormats(info),
-      ...(info.formats || []),
-        ],
-        sourceUrl,
-      );
-    if (!best?.url) return null;
-    return {
-      url: best.url,
-      mediaKind: this.getYtdlpMediaKind(best),
-    };
-  }
-
-  private normalizeYtdlpQuality(value: string | undefined): YtdlpQuality {
-    return ["auto", "best", "1080", "720", "480", "360"].includes(value || "")
-      ? (value as YtdlpQuality)
-      : "auto";
-  }
-
-  private getYtdlpFormatSelector(sourceUrl: string): string {
-    const quality = this.normalizeYtdlpQuality(this.settings.ytdlpQuality);
-    const progressiveVideo = "[vcodec!=none][acodec!=none]";
-    const mp4Progressive = `[ext=mp4]${progressiveVideo}`;
-    const webmProgressive = `[ext=webm]${progressiveVideo}`;
-
-    if (quality === "auto") {
-      return isYouTubeUrl(sourceUrl)
-        ? "best[protocol=https][ext=mp4][vcodec!=none][acodec!=none]/best[protocol=http][ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=webm][vcodec!=none][acodec!=none]"
-        : "best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=webm][vcodec!=none][acodec!=none]/best[protocol*=m3u8][vcodec!=none]/best[vcodec!=none]";
-    }
-
-    if (quality === "best") {
-      return `best${mp4Progressive}/best${webmProgressive}/best${progressiveVideo}`;
-    }
-
-    const maxHeight = Number(quality);
-    return [
-      `best${mp4Progressive}[height<=${maxHeight}]`,
-      `best${webmProgressive}[height<=${maxHeight}]`,
-      `best${progressiveVideo}[height<=${maxHeight}]`,
-    ].join("/");
-  }
-
   private async runYtdlpJson(
     childProcess: NodeChildProcess,
     executable: string,
@@ -1814,7 +1449,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       childProcess.execFile(
         executable,
         args,
-        { timeout: 60000, maxBuffer: 30 * 1024 * 1024 },
+        { timeout: 60000, maxBuffer: 30 * 1024 * 1024, windowsHide: true },
         (error, out, err) => {
           if (error) {
             reject(new Error(err || String(error)));
@@ -1833,72 +1468,94 @@ export default class SmartMediaNotesPlugin extends Plugin {
 
   async resolveAndSaveDirectUrl(url: string): Promise<void> {
     if (Platform.isMobileApp) {
-      new Notice("yt-dlp direct URL resolving is only available on desktop.");
+      new Notice("Direct URL resolving is only available on desktop.");
       return;
     }
-    if (isBilibiliUrl(url)) {
-      new Notice("Bilibili uses the existing experimental Bilibili direct playback setting.");
-      return;
+    const key = this.getDirectUrlKey(url);
+    const pending = this.directUrlResolutions ||= new Map();
+    if (pending.has(key)) return pending.get(key);
+    const task = this.resolveWithYtdlp(url);
+    pending.set(key, task);
+    try { await task; } finally { pending.delete(key); }
+  }
+
+  private async saveDirectUrlCandidate(
+    url: string, candidate: DirectUrlCandidate,
+    info: { title?: string; extractor?: string; expiresAt?: number },
+    selection: NonNullable<ReturnType<typeof chooseFormat>>,
+  ): Promise<void> {
+    const key = this.getDirectUrlKey(url), previous = this.directUrlMap[key];
+    const videoExpiresAt = Math.min(this.getDirectUrlExpiry(candidate.url), info.expiresAt || Infinity);
+    const audioExpiresAt = candidate.audioUrl ? Math.min(this.getDirectUrlExpiry(candidate.audioUrl), info.expiresAt || Infinity) : undefined;
+    this.directUrlMap[key] = {
+      originalUrl: key, directUrl: candidate.url, audioUrl: candidate.audioUrl,
+      format: { videoId: selection.videoId, audioId: selection.audioId, label: selection.label },
+      title: info.title, extractor: info.extractor, mediaKind: candidate.mediaKind,
+      resolvedAt: Date.now(),
+      trackMode: candidate.audioUrl ? previous?.trackMode ?? 'both' : candidate.mediaKind === 'audio' ? 'audio' : undefined,
+      videoExpiresAt, audioExpiresAt, expiresAt: Math.min(videoExpiresAt, audioExpiresAt ?? Infinity),
+    };
+    try { await this.saveDirectUrlMapToVault(); }
+    catch (error) {
+      if (previous) this.directUrlMap[key] = previous;
+      else delete this.directUrlMap[key];
+      throw error;
     }
+    new Notice(candidate.audioUrl ? "Video and audio links saved." : "Direct link saved.");
+  }
+
+  private async resolveWithYtdlp(url: string): Promise<void> {
     const childProcess = this.getNodeChildProcess();
     if (!childProcess?.execFile) {
       new Notice("Node child_process is unavailable in this Obsidian environment.");
       return;
     }
     const executable = this.settings.ytdlpPath || "yt-dlp";
-    const baseArgs = [
-      "--dump-single-json",
-      "--no-playlist",
-      "--no-warnings",
-    ];
-    const args = [
-      ...baseArgs,
-      "-f",
-      this.getYtdlpFormatSelector(url),
-      url,
-    ];
+    const site = ytdlpSite(url);
+    const recommended = this.settings.ytdlpSitePreferences?.[site] === true;
+    const args = [...ytdlpArgs(site, this.settings.ytdlpQuality, recommended), url];
+    let preferSelectedPair = recommended && (site === 'youtube' || site === 'bilibili');
     new Notice("Resolving direct URL with yt-dlp...");
     let stdout = "";
     try {
       stdout = await this.runYtdlpJson(childProcess, executable, args);
     } catch (error) {
       if (!this.isYtdlpFormatUnavailable(error)) {
-        new Notice(`yt-dlp failed: ${error instanceof Error ? error.message : String(error)}`);
+        new Notice(extractionFailure(error));
         return;
       }
       new Notice("Requested yt-dlp format was unavailable. Retrying with automatic format discovery...");
+      preferSelectedPair = false;
       try {
-        stdout = await this.runYtdlpJson(childProcess, executable, [...baseArgs, url]);
+        stdout = await this.runYtdlpJson(childProcess, executable, [...YTDLP_BASE_ARGS, url]);
       } catch (fallbackError) {
-        new Notice(`yt-dlp failed: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`);
+        new Notice(extractionFailure(fallbackError));
         return;
       }
     }
     if (!stdout) return;
     try {
-      const info = JSON.parse(stdout) as YtdlpInfo;
-      const directCandidate = this.pickBrowserPlayableDirectUrl(info, url);
-      if (!directCandidate) {
+      const info = JSON.parse(stdout) as StreamInfo;
+      const menu = formatMenu(info, url, this.settings.ytdlpQuality, preferSelectedPair, true);
+      const key = this.getDirectUrlKey(url);
+      const saved = this.directUrlMap?.[key]?.format;
+      const index = saved?.videoId ? menu.videos.findIndex(item => item.id === saved.videoId) : -1;
+      const sound = saved?.audioId ? menu.audio.findIndex(item => item.id === saved.audioId) : -1;
+      const selection = chooseFormat(menu, Math.max(0, index), Math.max(0, sound));
+      if (!selection) {
         const message = isYouTubeUrl(url)
-          ? "yt-dlp resolved this YouTube link, but only found HLS or separated streams. YouTube HLS is blocked by CORS in Obsidian; keep using iframe/external playback for this video."
+          ? "No compatible single stream or HTTP video/audio pair was found. Update yt-dlp and its JavaScript runtime, or use the original page player."
           : "yt-dlp resolved this page, but did not find a browser-playable video URL. This site may expose audio-only, separated audio/video streams, headers, or cookies.";
         new Notice(message);
         return;
       }
-      const key = this.getDirectUrlKey(url);
-      this.directUrlMap[key] = {
-        originalUrl: key,
-        directUrl: directCandidate.url,
-        title: info.title,
-        extractor: info.extractor,
-        mediaKind: directCandidate.mediaKind,
-        resolvedAt: Date.now(),
-        expiresAt: this.getDirectUrlExpiry(directCandidate.url),
-      };
-      await this.saveDirectUrlMapToVault();
-      new Notice("Direct URL saved to the vault sync map.");
-    } catch (error) {
-      new Notice(`Could not parse yt-dlp output: ${error instanceof Error ? error.message : String(error)}`);
+      await this.saveDirectUrlCandidate(url, selection.candidate, info, selection);
+      const menus = this.directFormats ||= new Map<string, FormatMenu>();
+      menus.delete(key);
+      menus.set(key, menu);
+      if (menus.size > 40) menus.delete(menus.keys().next().value!);
+    } catch {
+      new Notice("Could not read or save yt-dlp formats.");
     }
   }
 
@@ -2060,7 +1717,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
     },
   ): Promise<void> {
     const content = await file.text();
-    const cues = parseSubtitleFile(content, file.name);
+      const cues = parseSubtitleFile(content);
     if (!cues.length) {
       new Notice("No subtitle cues were detected in that file.");
       return;
@@ -2523,9 +2180,9 @@ export default class SmartMediaNotesPlugin extends Plugin {
     const lines = source.split("\n");
     for (const line of lines) {
       const trimmed = line.trim();
-      const subheadMatch = trimmed.match(/^#{1,6}\s*(.+)$/);
-      if (subheadMatch) {
-        currentSubhead = subheadMatch[1].trim();
+      const subhead = noteSubhead(trimmed);
+      if (subhead !== undefined) {
+        currentSubhead = subhead;
         continue;
       }
       const timeRegex = /\b\d{1,2}:\d{1,2}(?::\d{1,2})?\b/g;
@@ -2847,12 +2504,13 @@ export default class SmartMediaNotesPlugin extends Plugin {
             text: entry.preview,
           });
         }
-        preview.style.display = "none";
+        preview.hidden = true;
+        expandBtn.setAttribute("aria-expanded", "false");
         expandBtn.addEventListener("click", (event) => {
           event.stopPropagation();
-          const shouldShow = preview.style.display === "none";
-          preview.style.display = shouldShow ? "block" : "none";
-          expandBtn.setText(shouldShow ? "-" : "+");
+          preview.hidden = !preview.hidden;
+          expandBtn.setAttribute("aria-expanded", String(!preview.hidden));
+          expandBtn.setText(preview.hidden ? "+" : "−");
         });
       }
     });
@@ -2898,7 +2556,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       sourceLabel?: string;
       displayPath?: string;
     },
-    options?: { skipInsert?: boolean; directPlaybackOverride?: boolean },
+    options?: { skipInsert?: boolean; directPlaybackOverride?: PlaybackOverride },
   ): Promise<void> {
     const editor = this.getActiveEditor();
     if (editor && this.settings.autoInsertLibraryNote && !options?.skipInsert) {
@@ -3076,66 +2734,11 @@ export default class SmartMediaNotesPlugin extends Plugin {
   }
 
   async startVoiceRecording(): Promise<void> {
-    if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
-      new Notice("Voice recording is already running.");
-      return;
-    }
-    if (
-      !navigator.mediaDevices?.getUserMedia ||
-      typeof MediaRecorder === "undefined"
-    ) {
-      if (this.editor)
-        this.editor.replaceSelection(ERRORS["VOICE_RECORDING_UNAVAILABLE"]);
-      return;
-    }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: true,
-    });
-    this.recordedChunks = [];
-    this.mediaRecorder = new MediaRecorder(stream);
-    this.mediaRecorder.ondataavailable = (event: BlobEvent) => {
-      if (event.data && event.data.size > 0) {
-        this.recordedChunks.push(event.data);
-      }
-    };
-    this.mediaRecorder.onstop = () => {
-      stream.getTracks().forEach((track) => track.stop());
-    };
-    this.mediaRecorder.start();
-    new Notice("Voice recording started.");
+    await this.voiceLibrary.start(this.editor);
   }
 
   async stopVoiceRecording(editor: Editor): Promise<void> {
-    if (
-      !this.mediaRecorder ||
-      this.mediaRecorder.state === "inactive"
-    ) {
-      new Notice("No voice recording is currently running.");
-      return;
-    }
-    const recorder = this.mediaRecorder;
-    await new Promise<void>((resolve) => {
-      recorder.addEventListener("stop", () => resolve(), { once: true });
-      recorder.stop();
-    });
-    const mimeType = recorder.mimeType || "audio/webm";
-    const blob = new Blob(this.recordedChunks, { type: mimeType });
-    this.mediaRecorder = null;
-    this.recordedChunks = [];
-
-    const folder = await this.ensureFolder(
-      this.settings.recordingsFolder,
-    );
-    const extension = mimeType.includes("ogg") ? "ogg" : "webm";
-    const filename = `voice-note-${Date.now()}.${extension}`;
-    const path = normalizePath(`${folder}/${filename}`);
-    const arrayBuffer = await blob.arrayBuffer();
-    await this.app.vault.createBinary(path, arrayBuffer);
-
-    editor.replaceSelection(
-      `\`\`\`voice-bar\n${path}\n\`\`\`\n`,
-    );
-    new Notice(`Voice recording saved to ${path}.`);
+    await this.voiceLibrary.stop(editor);
   }
 
   // ---- Main activate view ----
@@ -3147,7 +2750,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       alias?: string;
       sourceUrl?: string;
       displayPath?: string;
-      directPlaybackOverride?: boolean;
+      directPlaybackOverride?: PlaybackOverride;
       startTime?: number;
     },
   ): Promise<void> {
@@ -3164,9 +2767,11 @@ export default class SmartMediaNotesPlugin extends Plugin {
       }
     }
     let usedDirectUrl = false;
-    const shouldUseDirectPlayback =
-      mediaContext?.directPlaybackOverride ??
-      (Platform.isMobileApp && isYouTubeUrl(url) ? true : this.settings.directPlayback);
+    let directEntry: DirectUrlEntry | undefined;
+    const override = mediaContext?.directPlaybackOverride;
+    const bili = isBilibiliUrl(url) ? bilibiliMode(this.settings.bilibiliPlayback, override) : undefined;
+    const shouldUseDirectPlayback = bili ? bili === 'ytdlp' :
+      override ?? (Platform.isMobileApp && isYouTubeUrl(url) ? true : this.settings.directPlayback);
     if (
       !systemPath &&
       shouldUseDirectPlayback &&
@@ -3181,16 +2786,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       if (directUrl) {
         resolvedUrl = directUrl;
         usedDirectUrl = true;
-      } else {
-        const reloadedDirectUrl = this.getValidDirectUrl(
-          url,
-          mediaContext?.sourceUrl,
-          mediaContext?.displayPath,
-        );
-        if (reloadedDirectUrl) {
-          resolvedUrl = reloadedDirectUrl;
-          usedDirectUrl = true;
-        }
+        directEntry = this.getDirectUrlEntry(url, mediaContext?.sourceUrl, mediaContext?.displayPath) ?? undefined;
       }
     }
     if (!usedDirectUrl && !systemPath && Platform.isMobileApp && isYouTubeUrl(url)) {
@@ -3201,18 +2797,19 @@ export default class SmartMediaNotesPlugin extends Plugin {
       new Notice("Opening YouTube externally on mobile.");
       return;
     }
-    if (
-      !systemPath &&
-      this.settings.experimentalBilibiliDirectPlayback &&
-      isBilibiliUrl(url)
-    ) {
+    if (bili === 'ytdlp' && !usedDirectUrl) new Notice('No valid yt-dlp link. Opening the original Bilibili page.');
+    let isBilibiliDirectAttempt = false;
+    if (!systemPath && bili && !usedDirectUrl && (bili === 'cookie' || new URL(normalizeMediaCandidate(url)).hostname === 'b23.tv')) {
       const source = await resolveBilibiliSource(url, {
-        preferDirect: true,
-        cookie: this.settings.bilibiliCookie,
+        preferDirect: bili === 'cookie',
+        cookie: bili === 'cookie' ? this.settings.bilibiliCookie : undefined,
       });
+      resolvedUrl = source.url;
       if (source.type === "direct") {
-        resolvedUrl = source.url;
-        new Notice("Bilibili direct playback enabled for this video.");
+        isBilibiliDirectAttempt = true;
+        new Notice("Bilibili built-in playback enabled.");
+      } else if (bili === 'cookie') {
+        new Notice("Bilibili Cookie playback unavailable. Opening the original page.");
       }
     }
     if (!this.app.workspace.getLeavesOfType(VIDEO_VIEW).some((leaf) =>
@@ -3222,7 +2819,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
     }
     this.currentUrl = resolvedUrl;
     this.currentUrlKey = systemPath || isBilibiliUrl(url) || usedDirectUrl ? url : resolvedUrl;
-    this.currentUrlCanSeek = usedDirectUrl || (!isYouTubeUrl(url) && (!isBilibiliUrl(url) || resolvedUrl !== url));
+    this.currentUrlCanSeek = usedDirectUrl || isBilibiliDirectAttempt || (!isYouTubeUrl(url) && !bili);
     this.currentMediaAlias = mediaContext?.alias || "";
     this.currentMediaSourceUrl = mediaContext?.sourceUrl || url;
     this.currentMediaDisplayPath = mediaContext?.displayPath || mediaContext?.sourceUrl || url;
@@ -3230,7 +2827,6 @@ export default class SmartMediaNotesPlugin extends Plugin {
     const playbackSession = this.transcriptPlayback.begin(this.getSubtitleAliasKeys(url, vaultFile), mediaContext?.startTime ?? this.settings.urlStartTimeMap.get(url) ?? 0);
     this.editor = editor;
     await this.showMobileTimestampRail(editor);
-    const isBilibiliDirectAttempt = isBilibiliUrl(url) && resolvedUrl !== url;
 
     const videoLeaf = await this.getOrCreateVideoLeaf();
     this.app.workspace.revealLeaf(videoLeaf);
@@ -3239,12 +2835,13 @@ export default class SmartMediaNotesPlugin extends Plugin {
     for (const leaf of leaves) {
       if (leaf.view instanceof VideoView) {
         const subs = await this.getSubtitlesForUrl(url, vaultFile);
-        // Detect audio using the original URL; local blob URLs have no file extension.
-        const audio = isAudioFile(url) ||
+        const audio = (directEntry && playbackTracks(directEntry).audioOnly) || isAudioFile(url) ||
           (systemPath ? isAudioFile(systemPath) : false) ||
           (vaultFile?.extension
             ? !getVideoFormats().includes(vaultFile.extension.toLowerCase())
             : false);
+        const isCurrentPlayer = () => this.currentUrl === resolvedUrl && leaf.view instanceof VideoView &&
+          leaf.view.currentEphemeralState?.setupError === state.setupError;
         const state: VideoEphemeralState = {
           url: resolvedUrl,
           setupPlayer: (player, setPlaying) => {
@@ -3252,27 +2849,30 @@ export default class SmartMediaNotesPlugin extends Plugin {
             this.setPlaying = setPlaying;
           },
           setupError: (err: string) => {
+            if (!isCurrentPlayer()) return;
             if (isBilibiliDirectAttempt) {
               new Notice("Bilibili direct playback failed. Falling back to embedded player.");
-              const previous = this.settings.experimentalBilibiliDirectPlayback;
-              this.settings.experimentalBilibiliDirectPlayback = false;
-              void this.activateView(url, editor, vaultFile, mediaContext).finally(() => {
-                this.settings.experimentalBilibiliDirectPlayback = previous;
-              });
+              void this.activateView(url, editor, vaultFile, { ...mediaContext, directPlaybackOverride: false });
               return;
             }
             if (usedDirectUrl) {
-              new Notice("Direct URL playback failed. Marking this cached URL invalid and falling back.");
+              new Notice(`${err} Switching to Original playback.`, 12000);
               void this.invalidateDirectUrl(
                 url,
                 [mediaContext?.sourceUrl, mediaContext?.displayPath],
                 err,
+                directEntry,
               ).finally(() => {
+                if (!isCurrentPlayer()) return;
                 void this.activateView(url, editor, vaultFile, {
                   ...mediaContext,
                   directPlaybackOverride: false,
                 });
               });
+              return;
+            }
+            if (state.isHls || isHlsUrl(resolvedUrl)) {
+              new Notice(err, 12000);
               return;
             }
             if (editor) {
@@ -3318,7 +2918,9 @@ export default class SmartMediaNotesPlugin extends Plugin {
             });
           },
           isAudio: audio,
-          forceNativePlayer: usedDirectUrl,
+          forceNativePlayer: usedDirectUrl || isBilibiliDirectAttempt,
+          audioUrl: directEntry && playbackTracks(directEntry).companion,
+          isHls: directEntry?.mediaKind === 'hls',
         };
         leaf.setEphemeralState(state);
         void this.saveSettings();
@@ -3328,48 +2930,17 @@ export default class SmartMediaNotesPlugin extends Plugin {
 
   // ---- Settings persistence ----
   //
-  // subtitleLibrary is a runtime memory cache and is never written to data.json.
-  // Subtitle data lives in vault .srt/.vtt files mapped through subtitleFileMap.
-  // Start with an empty cache and load subtitles from disk on demand.
 
   async loadSettings(): Promise<void> {
     const data = (await this.loadData()) as PersistedSettingsData | null;
     if (data) {
-      // Remove the legacy subtitleLibrary cache from data.json.
       if (data.subtitleLibrary && Object.keys(data.subtitleLibrary).length > 0) {
         data.subtitleLibrary = {};
-        // Save the cleaned data immediately.
         await this.saveData({ ...data, subtitleLibrary: {} });
       }
 
-      const map = new Map<string, number>(
-        Object.keys(data.urlStartTimeMap || {}).map((k) => [
-          k,
-          data.urlStartTimeMap[k],
-        ]),
-      );
-      this.settings = {
-        ...(DEFAULT_SETTINGS as SmartMediaNotesSettings),
-        ...data,
-        directPlayback:
-          data.directPlayback ?? data.youtubeDirectPlayback ?? DEFAULT_SETTINGS.directPlayback,
-        ytdlpPath:
-          data.ytdlpPath || data.youtubeDlpPath || DEFAULT_SETTINGS.ytdlpPath,
-        ytdlpQuality: data.ytdlpQuality || DEFAULT_SETTINGS.ytdlpQuality,
-        urlStartTimeMap: map,
-        // Start with an empty subtitle cache and load files on demand.
-        subtitleLibrary: {},
-        subtitleFileMap: data.subtitleFileMap || {},
-        directPlaybackOverrides: data.directPlaybackOverrides || {},
-        rssSubscriptions: data.rssSubscriptions || [],
-        mediaFolders: data.mediaFolders || [],
-      };
-    } else {
-      this.settings = {
-        ...(DEFAULT_SETTINGS as SmartMediaNotesSettings),
-        urlStartTimeMap: new Map<string, number>(),
-      };
     }
+    this.settings = restorePluginSettings(data);
     // Apply user-defined media format lists to the shared module-level lists
     setMediaFormats(
       this.settings.videoFormats || DEFAULT_SETTINGS.videoFormats!,
@@ -3380,7 +2951,6 @@ export default class SmartMediaNotesPlugin extends Plugin {
   }
 
   async saveSettings(): Promise<void> {
-    // Exclude subtitleLibrary from persistence; it is only a runtime cache.
     const { subtitleLibrary: _subtitleLibrary, ...toSave } = this.settings;
     await this.saveData({
       ...toSave,
@@ -3420,226 +2990,6 @@ class VaultMediaModal extends FuzzySuggestModal<TFile> {
   }
 }
 
-class PodcastModal extends Modal {
-  plugin: SmartMediaNotesPlugin;
-  feedUrl: string;
-  editor: Editor | null;
-  episodes: PodcastEpisode[] = [];
-  feedTitle: string = "";
-  error: string | null = null;
-
-  constructor(
-    app: App,
-    plugin: SmartMediaNotesPlugin,
-    feedUrl: string,
-    editor: Editor | null,
-  ) {
-    super(app);
-    this.plugin = plugin;
-    this.feedUrl = feedUrl;
-    this.editor = editor;
-  }
-
-  onOpen(): void {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.addClass("smn-podcast-modal");
-    const loadingDiv = contentEl.createEl("div", {
-      style: { padding: "24px", textAlign: "center" },
-    });
-    loadingDiv.createEl("div", {
-      text: "🎙",
-      style: { fontSize: "32px", marginBottom: "12px" },
-    });
-    loadingDiv.createEl("div", {
-      text: "Loading podcast feed...",
-      style: { color: "var(--text-muted)", fontSize: "14px" },
-    });
-    loadingDiv.createEl("div", {
-      text: this.feedUrl,
-      style: {
-        color: "var(--text-faint)",
-        fontSize: "11px",
-        marginTop: "4px",
-        wordBreak: "break-all",
-      },
-    });
-    void this.loadFeed();
-  }
-
-  async loadFeed(): Promise<void> {
-    const { contentEl } = this;
-    try {
-      const result = await this.plugin.fetchPodcastEpisodes(this.feedUrl);
-      this.feedTitle = result.feedTitle;
-      this.episodes = result.episodes;
-      this.error = result.error;
-    } catch (e) {
-      this.error =
-        "Failed to load podcast feed. The server may block cross-origin requests.";
-    }
-
-    if (this.error) {
-      contentEl.empty();
-      const errDiv = contentEl.createEl("div", {
-        style: { padding: "24px", textAlign: "center" },
-      });
-      errDiv.createEl("div", {
-        text: "⚠️",
-        style: { fontSize: "32px", marginBottom: "12px" },
-      });
-      errDiv.createEl("p", {
-        text: this.error,
-        style: {
-          color: "var(--text-error)",
-          fontSize: "13px",
-          marginBottom: "12px",
-        },
-      });
-      const retryBtn = errDiv.createEl("button", { text: "Retry" });
-      retryBtn.addClass("smn-podcast-error-retry");
-      retryBtn.addEventListener("click", () => {
-        this.error = null;
-        this.onOpen();
-      });
-      return;
-    }
-
-    contentEl.empty();
-    const titleBar = contentEl.createEl("div", {
-      style: {
-        padding: "14px 16px 10px",
-        borderBottom: "1px solid var(--background-modifier-border)",
-        flexShrink: 0,
-      },
-    });
-    titleBar.createEl("div", {
-      text: "🎙 " + this.feedTitle,
-      style: { fontWeight: 700, fontSize: "15px" },
-    });
-    titleBar.createEl("div", {
-      text: this.episodes.length + " episodes",
-      style: {
-        fontSize: "11px",
-        color: "var(--text-muted)",
-        marginTop: "2px",
-      },
-    });
-    const list = contentEl.createEl("div", {
-      style: { overflowY: "auto", flex: 1 },
-    });
-    this.episodes.forEach((ep, i) => {
-      const num = this.episodes.length - i;
-      const row = list.createEl("div", {
-        cls: "smn-podcast-ep-row",
-        style: {
-          display: "flex",
-          alignItems: "flex-start",
-          gap: "10px",
-          padding: "10px 16px",
-          cursor: "pointer",
-          borderBottom: "1px solid var(--background-modifier-border)",
-          transition: "background 0.1s",
-        },
-      });
-      const badge = row.createEl("div", {
-        text: String(num),
-        style: {
-          width: "26px",
-          height: "26px",
-          borderRadius: "50%",
-          background: "var(--interactive-accent)",
-          color: "var(--text-on-accent)",
-          fontSize: "11px",
-          fontWeight: 700,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-          marginTop: "1px",
-        },
-      });
-      const body = row.createEl("div", {
-        style: { flex: 1, minWidth: 0 },
-      });
-      body.createEl("div", {
-        text: ep.title,
-        style: {
-          fontWeight: 600,
-          fontSize: "13px",
-          lineHeight: "1.3",
-          wordBreak: "break-word",
-        },
-      });
-      const meta = body.createEl("div", {
-        style: {
-          display: "flex",
-          gap: "12px",
-          marginTop: "3px",
-          fontSize: "11px",
-          color: "var(--text-muted)",
-        },
-      });
-      if (ep.date) {
-        try {
-          const d = new Date(ep.date);
-          meta.createEl("span", {
-            text: d.toLocaleDateString(undefined, {
-              month: "short",
-              day: "numeric",
-              year: "numeric",
-            }),
-          });
-        } catch (_) {
-          meta.createEl("span", { text: ep.date });
-        }
-      }
-      if (ep.duration)
-        meta.createEl("span", { text: "⏱ " + ep.duration });
-      if (ep.description)
-        body.createEl("div", {
-          text: ep.description,
-          style: {
-            fontSize: "11px",
-            color: "var(--text-faint)",
-            marginTop: "3px",
-            lineHeight: "1.3",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          },
-        });
-      row.addEventListener("click", async () => {
-        this.close();
-        const note =
-          "```timestamp-url\n" +
-          ep.url +
-          "\n```\n> 🎙 " +
-          this.feedTitle +
-          ": " +
-          ep.title +
-          "\n";
-        this.editor?.replaceSelection(note);
-        await this.plugin.activateView(ep.url, this.editor, null, {
-          alias: ep.title,
-          sourceUrl: ep.url,
-          displayPath: ep.url,
-        });
-        await this.plugin.trackTimestamp(ep.url, {
-          title: ep.title,
-          sourceLabel: this.feedTitle,
-          displayPath: ep.url,
-        });
-        await this.plugin.refreshLibraryView();
-      });
-    });
-  }
-
-  onClose(): void {
-    this.contentEl.empty();
-  }
-}
-
 class LocalFileModal extends Modal {
   activateView: (
     url: string,
@@ -3673,6 +3023,7 @@ class LocalFileModal extends Modal {
   }
 
   onOpen(): void {
+    this.contentEl.addClass('smn-dialog');
     const { contentEl } = this;
     const input = contentEl.createEl("input");
     input.setAttribute("type", "file");
@@ -3710,6 +3061,7 @@ class SubtitleModal extends Modal {
   }
 
   onOpen(): void {
+    this.contentEl.addClass('smn-dialog');
     const { contentEl } = this;
     const targetUrl = this.plugin.getTargetUrl(this.plugin.editor!);
     const targetAlias = this.plugin.getTargetAlias(this.plugin.editor || undefined);

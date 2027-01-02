@@ -6,20 +6,12 @@ import React, {
   useState,
 } from "react";
 
-export interface EmbedPlayerHandle {
-  seekTo(seconds: number): void;
-  getCurrentTime(): number;
-  props: {
-    playing: boolean;
-  };
-}
+import type { PlayerHandle } from '../../media/player';
 
 interface EmbedPlayerProps {
   embedUrl: string;
   originalUrl: string;
   title: string;
-  width: string | number;
-  height: string | number;
   playing: boolean;
   start?: number;
   onReady: () => void;
@@ -56,14 +48,12 @@ function withYouTubeJsApi(embedUrl: string): string {
   }
 }
 
-const EmbedPlayer = forwardRef<EmbedPlayerHandle, EmbedPlayerProps>(
+const EmbedPlayer = forwardRef<PlayerHandle, EmbedPlayerProps>(
   (
     {
       embedUrl,
       originalUrl,
       title,
-      width,
-      height,
       start = 0,
       onReady,
       onProgress,
@@ -156,7 +146,7 @@ const EmbedPlayer = forwardRef<EmbedPlayerHandle, EmbedPlayerProps>(
     };
 
     return (
-      <div className="smn-embed-player" style={{ width, height }}>
+      <div className="smn-embed-player">
         <div className="smn-embed-toolbar">
           <span className="smn-embed-title">{title}</span>
           <span className="smn-embed-clock" title={useYouTubeMessaging ? "Current playback time is available for timestamps" : "Iframe players only expose timestamp jumps"}>

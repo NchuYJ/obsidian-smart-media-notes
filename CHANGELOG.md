@@ -6,6 +6,19 @@ The project started on 2026-05-14 and was developed over two days of intensive i
 
 ---
 
+## [1.5.0] — January 2, 2027
+
+- Play HLS master playlists in the media player, including separate video and audio renditions. Improve startup, seeking, error reporting and cleanup.
+- Import EPUB and converted documents as Markdown, organize reading notes and export selected content on desktop. Read and annotate synced chapters on mobile.
+- Manage recordings in vault databases and insert voice bars in Markdown. Use the media library to manage books, subtitles, feeds and playback formats.
+
+- Use yt-dlp for desktop stream resolution. Keep the original page player and Bilibili Cookie option.
+- Combine recording and attachment settings under Storage.
+- Export EPUB or Markdown ZIP outside the vault on desktop using a system save dialog or full file path. Fix browser dynamic-import failures by loading Node file modules through guarded desktop require. Restrict book import/export UI and commands to desktop; preserve synced Markdown reading and annotation on mobile.
+- Pair yt-dlp HTTP video/audio streams when no compatible combined stream exists. Synchronize native playback, seeking, rate and volume; expire both URLs together and retain original-page fallback. Share one native player component instead of duplicating video elements.
+
+---
+
 ## [1.4.0] — Subtitle Reader
 
 ### Added

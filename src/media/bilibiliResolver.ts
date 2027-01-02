@@ -29,21 +29,29 @@ interface ResolveOptions {
   preferDirect?: boolean;
 }
 
-async function expandBilibiliUrl(input: string, cookie?: string): Promise<string> {
+function isBilibiliPage(url: URL): boolean {
+  return url.protocol === 'https:' && !url.port && !url.username && !url.password &&
+    /^(?:(?:www|m|player)\.)?bilibili\.com$/i.test(url.hostname);
+}
+
+async function expandBilibiliUrl(input: string): Promise<string> {
   const normalized = normalizeMediaCandidate(input);
   try {
     const url = new URL(normalized);
-    if (url.hostname.toLowerCase() !== "b23.tv") return normalized;
+    if (url.protocol === 'http:') url.protocol = 'https:';
+    if (url.hostname !== 'b23.tv') return url.href;
     const response = await requestUrl({
-      url: normalized,
+      url: url.href,
       method: "GET",
-      headers: buildHeaders(cookie),
+      headers: buildHeaders(),
     });
     const html = String(response.text || "");
     const canonical =
       html.match(/<meta\s+property="og:url"\s+content="([^"]+)"/i)?.[1] ||
       html.match(/<link\s+rel="canonical"\s+href="([^"]+)"/i)?.[1];
-    return canonical || normalized;
+    if (!canonical) return normalized;
+    const target = new URL(canonical.replace(/&amp;/g, '&'), url);
+    return isBilibiliPage(target) ? target.href : normalized;
   } catch {
     return normalized;
   }
@@ -169,10 +177,11 @@ export async function resolveBilibiliSource(
   sourceUrl: string,
   options: ResolveOptions = {},
 ): Promise<BilibiliResolveResult> {
-  const normalizedSourceUrl = await expandBilibiliUrl(sourceUrl, options.cookie);
+  const normalizedSourceUrl = await expandBilibiliUrl(sourceUrl);
   const embedUrl = toBilibiliEmbedUrl(normalizedSourceUrl) || normalizedSourceUrl;
   if (!options.preferDirect) return { type: "embed", url: embedUrl };
   try {
+    if (!isBilibiliPage(new URL(normalizedSourceUrl))) return { type: 'embed', url: embedUrl };
     let pageInfo = await fetchPageInfo(normalizedSourceUrl, options.cookie);
     let html = "";
     if (!pageInfo) {

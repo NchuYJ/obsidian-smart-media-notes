@@ -3,3 +3,7 @@ dist/
 *.js.map
 .DS_Store
 .codegraph/
+data.json
+.venv-pdf/
+__pycache__/
+*.pyc

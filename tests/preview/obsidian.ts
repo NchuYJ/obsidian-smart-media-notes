@@ -15,6 +15,7 @@ export class Notice {
 
 function enhance(el: HTMLElement): any {
   return Object.assign(el, {
+    addClass(name: string) { el.classList.add(name); },
     createEl(tag: string, info: Record<string, string> = {}) {
       const child = enhance(document.createElement(tag));
       if (info.text) child.textContent = info.text;
@@ -25,6 +26,12 @@ function enhance(el: HTMLElement): any {
     createDiv(info?: Record<string, string>) { return this.createEl('div', info); },
     empty() { el.replaceChildren(); },
   });
+}
+
+if (!HTMLElement.prototype.setCssProps) {
+  HTMLElement.prototype.setCssProps = function (properties) {
+    for (const [key, value] of Object.entries(properties)) this.style.setProperty(key, String(value));
+  };
 }
 
 export class Modal {

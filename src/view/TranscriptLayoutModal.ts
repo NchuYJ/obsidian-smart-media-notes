@@ -5,6 +5,7 @@ export class TranscriptLayoutModal extends Modal {
   constructor(app: App, private readonly source: string, private readonly save: (source: string) => Promise<void>) { super(app); }
 
   onOpen(): void {
+    this.contentEl.addClass('smn-dialog');
     this.contentEl.createEl("h2", { text: "Transcript layout" });
     this.contentEl.createEl("p", { text: "Insert a blank line to start a paragraph; a single newline continues the same paragraph. You can also split a sentence into paragraphs. Keep the source and time markers." });
     const input = this.contentEl.createEl("textarea", { cls: "smn-transcript-layout-input" });

@@ -9,7 +9,7 @@ const { buildTranscriptBlock, parseTranscriptBlock, transcriptBlockPlainText, tr
 const { TranscriptPlayback, normalizeTranscriptSource } = harness.load('src/subtitles/playback.ts');
 const { replaceTranscriptBlock, validateTranscriptEdit } = harness.load('src/subtitles/editTranscript.ts');
 const srt = '\uFEFF1\r\n00:00:01,250 --> 00:00:03,500\r\n你好，第一句。\r\nSecond line\r\n\r\n2\r\n00:00:04,000 --> 00:00:05,000\r\n下一句';
-const cues = parseSubtitleFile(srt, 'lesson.srt');
+  const cues = parseSubtitleFile(srt);
 
 test('SRT import preserves milliseconds, Unicode and multiline text', () => {
   assert.deepEqual(cues, [
@@ -20,7 +20,7 @@ test('SRT import preserves milliseconds, Unicode and multiline text', () => {
 
 test('VTT cue identifiers and settings work; NOTE, STYLE and REGION are ignored', () => {
   const text = 'WEBVTT\n\nNOTE comment\n00:00.000 --> 00:10.000\nIgnore this\n\nSTYLE\n::cue { color: lime; }\n\nREGION\nid:test\n\nline-1\n00:02.125 --> 00:03.500 align:start position:0%\n<v Speaker><b>Hello</b> world\n';
-  assert.deepEqual(parseSubtitleFile(text, 'lesson.vtt'), [{ start: 2.125, end: 3.5, text: '<v Speaker><b>Hello</b> world' }]);
+  assert.deepEqual(parseSubtitleFile(text), [{ start: 2.125, end: 3.5, text: '<v Speaker><b>Hello</b> world' }]);
 });
 
 test('malformed, infinite, negative, reversed and empty cues are skipped', () => {
@@ -100,6 +100,7 @@ test('vault picker lists nested SRT/VTT files by full path and reads the chosen 
   function element(tag, info = {}) {
     const el = new EventTarget();
     Object.assign(el, info, { tag, children: [] });
+    el.addClass = name => { el.cls = name; };
     el.createEl = (childTag, childInfo) => { const child = element(childTag, childInfo); el.children.push(child); return child; };
     el.createDiv = (childInfo) => el.createEl('div', childInfo);
     el.querySelectorAll = (selector) => el.children.reduce((items, child) => items.concat(child.tag === selector ? [child] : [], child.querySelectorAll(selector)), []);
@@ -110,6 +111,7 @@ test('vault picker lists nested SRT/VTT files by full path and reads the chosen 
   modal.contentEl = element('div');
   modal.onload?.();
   modal.onOpen();
+  assert.equal(modal.contentEl.cls, 'smn-dialog');
   const buttons = modal.contentEl.querySelectorAll('button');
   assert.equal(buttons[0].text, 'Choose from vault');
   buttons[0].dispatchEvent(new Event('click'));
@@ -243,7 +245,7 @@ function pluginFixture() {
     workspace: { getLeavesOfType: () => leaves, revealLeaf: () => {} },
   };
   plugin.settings = {
-    directPlayback: false, experimentalBilibiliDirectPlayback: false,
+    directPlayback: false, bilibiliPlayback: 'original',
     urlStartTimeMap: new Map(), subtitleLibrary: {}, subtitleFileMap: {},
   };
   return { ...h, plugin, files, leaves, VideoView };
@@ -373,6 +375,47 @@ test('saved desktop file paths reopen through system-file resolution', async () 
   await plugin.seekToTranscriptSource('C:\\Videos\\lesson.mp4', 1.25);
   assert.equal(activations[0][0], '__system__:C:\\Videos\\lesson.mp4');
   assert.equal(activations[0][3].startTime, 1.25);
+});
+
+test('Bilibili opens the chosen source and only attaches active tracks to the player', async () => {
+  const { plugin, leaves, VideoView, obsidian } = pluginFixture();
+  const url = 'https://www.bilibili.com/video/BV1vL411G7N7/';
+  const view = Object.create(VideoView.prototype);
+  const leaf = { view, setEphemeralState: state => { view.currentEphemeralState = state; } };
+  leaves.push(leaf);
+  plugin.getOrCreateVideoLeaf = async () => leaf;
+  plugin.showMobileTimestampRail = plugin.saveSettings = plugin.saveDirectUrlMapToVault = async () => {};
+  plugin.getSubtitlesForUrl = async () => [];
+  plugin.settings.directPlayback = true;
+  plugin.settings.bilibiliCookie = 'fixture';
+  const video = 'https://media.test/v', audio = 'https://media.test/a';
+  plugin.directUrlMap = { [plugin.getDirectUrlKey(url)]: { directUrl: video, audioUrl: audio, expiresAt: Date.now() + 3600000 } };
+  let reads = 0, requests = 0;
+  plugin.loadDirectUrlMapFromVault = async () => { reads++; };
+  obsidian.requestUrl = async request => {
+    requests++;
+    assert.equal(request.headers.Cookie, 'fixture');
+    return { json: { code: 0, data: request.url.includes('pagelist') ? [{ cid: 7, page: 1 }] : { url: 'https://media.test/cookie' } } };
+  };
+  const open = async directPlaybackOverride => {
+    await plugin.activateView(url, null, null, { directPlaybackOverride });
+    const { url: primary, audioUrl, isAudio, forceNativePlayer } = view.currentEphemeralState;
+    return [primary, audioUrl, isAudio, forceNativePlayer];
+  };
+  assert.deepEqual(await open(), [url, undefined, false, false]);
+  plugin.settings.bilibiliPlayback = 'cookie';
+  assert.deepEqual(await open(), ['https://media.test/cookie', undefined, false, true]);
+  view.currentEphemeralState.setupError('network error');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(view.currentEphemeralState.url, url);
+  assert.equal(reads, 0);
+  assert.deepEqual(await open(true), [video, audio, false, true]);
+  await plugin.selectTrackMode(url, 'audio');
+  assert.deepEqual(await open(true), [audio, undefined, true, true]);
+  await plugin.selectTrackMode(url, 'video');
+  assert.deepEqual(await open(true), [video, undefined, false, true]);
+  assert.equal(reads, 3);
+  assert.equal(requests, 2);
 });
 
 test('opening a closed player preserves milliseconds and publishes time without player subtitles', async () => {

@@ -1,0 +1,87 @@
+/* Source: NchuYJ/obsidian-smart-media-notes @ cdc7443b714946f6e9271f622aa9235c18198f3f */
+/* ── Voice Bar (inline audio player) ── */
+.smn-voice-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 14px;
+  background: var(--background-modifier-hover);
+  cursor: pointer;
+  user-select: none;
+  max-width: 220px;
+  min-width: 80px;
+  border: 1px solid var(--background-modifier-border);
+}
+.smn-voice-bar-play {
+  font-size: 11px;
+  flex-shrink: 0;
+  line-height: 1;
+  width: 14px;
+  text-align: center;
+}
+.smn-voice-bar-wave {
+  display: flex;
+  align-items: center;
+  gap: 1.5px;
+  flex: 1;
+  height: 16px;
+  overflow: hidden;
+}
+.smn-voice-bar-wave-bar {
+  width: 2px;
+  border-radius: 1px;
+  background: var(--interactive-accent);
+  flex-shrink: 0;
+  transition: background 0.2s, opacity 0.2s;
+}
+.smn-voice-bar-wave-bar.active {
+  background: var(--text-accent);
+  opacity: 1;
+}
+.smn-voice-bar-wave-bar.idle {
+  opacity: 0.35;
+}
+.smn-voice-bar-duration {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  min-width: 30px;
+  text-align: center;
+}
+.smn-voice-bar-current {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-accent);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  min-width: 30px;
+  text-align: center;
+}
+.smn-voice-bar-current.is-hidden,
+.smn-voice-bar-duration.is-hidden {
+  display: none;
+}
+.smn-voice-bar-delete {
+  font-size: 12px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  opacity: 0.5;
+  transition: opacity 0.15s, color 0.15s;
+}
+.smn-voice-bar-delete:hover {
+  opacity: 1;
+  color: var(--text-error);
+}
+.smn-hidden-audio {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  width: 1px;
+  height: 1px;
+}

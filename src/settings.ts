@@ -1,6 +1,12 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { bilibiliModes, type BilibiliMode, type PlaybackOverride } from './media/playback';
+import { App, Platform, PluginSettingTab, Setting } from "obsidian";
 import type SmartMediaNotesPlugin from "./main";
+import { SITE_OPTIONS, SITE_TIPS, YTDLP_BASE_ARGS, ytdlpArgs, type SitePreferences, type YtdlpSite } from './media/ytdlp';
+import { displayBookSettings } from "./documents/integration";
+import { DEFAULT_NOTE_ATTACHMENTS, displayNoteSettings } from "./notes/attachments";
+import { displayStorageSettings } from "./storage/settings";
 import { DEFAULT_VIDEO_FORMATS, DEFAULT_AUDIO_FORMATS, SubtitleCue } from "./utils";
+import { DEFAULT_ANNOTATION_APPEARANCE, type AnnotationAppearance } from "./documents/annotationAppearance";
 
 export interface TimestampEntry {
   url: string;
@@ -12,7 +18,18 @@ export interface TimestampEntry {
   lastOpened: number;
 }
 
-export interface SmartMediaNotesSettings {
+export interface SmartMediaNotesSettings extends AnnotationAppearance {
+  noteAttachmentsFolder: string;
+  manageNoteAttachments: boolean;
+  voiceDeleteWithMarkdown: boolean;
+  bookImportFolder: string;
+  bookKeepSource: boolean;
+  bookShowAnnotations: boolean;
+  annotationHighlightSource: boolean;
+  annotationCollapsedStyle: 'block' | 'line';
+  bookAnnotationFolder: string;
+  bookAnnotationAttachments: boolean;
+  bookExportFolder: string;
   noteTitle: string;
   urlStartTimeMap: Map<string, number>;
   urlColor: string;
@@ -38,19 +55,32 @@ export interface SmartMediaNotesSettings {
   mediaFolders: string[];
   videoFormats: string;
   audioFormats: string;
-  experimentalBilibiliDirectPlayback: boolean;
+  bilibiliPlayback: BilibiliMode;
   bilibiliCookie: string;
   directPlayback: boolean;
-  directPlaybackOverrides: Record<string, boolean>;
+  directPlaybackOverrides: Record<string, PlaybackOverride>;
   ytdlpPath: string;
   ytdlpQuality: string;
+  ytdlpSitePreferences: SitePreferences;
   autoInsertLibraryNote: boolean;
   timestampCollection: TimestampEntry[];
   subtitleFileMap: Record<string, string>;
   subtitleLibrary: Record<string, SubtitleCue[]>;
 }
 
-export const DEFAULT_SETTINGS: Partial<SmartMediaNotesSettings> = {
+export const DEFAULT_SETTINGS: Omit<SmartMediaNotesSettings, 'urlStartTimeMap'> = {
+  ...DEFAULT_ANNOTATION_APPEARANCE,
+  noteAttachmentsFolder: DEFAULT_NOTE_ATTACHMENTS,
+  manageNoteAttachments: true,
+  voiceDeleteWithMarkdown: true,
+  bookImportFolder: 'Books',
+  bookKeepSource: false,
+  bookShowAnnotations: true,
+  annotationHighlightSource: true,
+  annotationCollapsedStyle: 'block',
+  bookAnnotationFolder: 'annotation',
+  bookAnnotationAttachments: true,
+  bookExportFolder: 'Exports/Books',
   noteTitle: "",
   urlColor: "blue",
   timestampColor: "green",
@@ -58,7 +88,7 @@ export const DEFAULT_SETTINGS: Partial<SmartMediaNotesSettings> = {
   timestampTextColor: "white",
   forwardSeek: "10",
   backwardsSeek: "10",
-  recordingsFolder: "Attachments/voice-notes",
+  recordingsFolder: DEFAULT_NOTE_ATTACHMENTS + "/voice",
   subtitleTemplate: "> [!quote] {time}\n> {text}\n",
   showSubtitleOverlay: true,
   showSubtitleBrowser: true,
@@ -70,17 +100,18 @@ export const DEFAULT_SETTINGS: Partial<SmartMediaNotesSettings> = {
   dictationLoopGap: "0.5",
   includeSubtitleWithTimestamp: false,
   timestampWithSubtitleTemplate: "> {time} {text}\n",
-  subtitleStorageFolder: "Subtitles",
+  subtitleStorageFolder: DEFAULT_NOTE_ATTACHMENTS + '/subtitles',
   rssSubscriptions: [],
   mediaFolders: [],
   videoFormats: DEFAULT_VIDEO_FORMATS,
   audioFormats: DEFAULT_AUDIO_FORMATS,
-  experimentalBilibiliDirectPlayback: false,
+  bilibiliPlayback: 'original',
   bilibiliCookie: "",
   directPlayback: true,
   directPlaybackOverrides: {},
   ytdlpPath: "yt-dlp",
   ytdlpQuality: "auto",
+  ytdlpSitePreferences: {},
   autoInsertLibraryNote: false,
   timestampCollection: [],
   subtitleFileMap: {},
@@ -138,7 +169,7 @@ const LOOP_GAPS: Record<string, string> = {
 };
 
 const YTDLP_QUALITY_OPTIONS: Record<string, string> = {
-  auto: "Auto",
+  auto: "Auto (default)",
   best: "Best",
   "1080": "1080p or lower",
   "720": "720p or lower",
@@ -148,21 +179,91 @@ const YTDLP_QUALITY_OPTIONS: Record<string, string> = {
 
 export class TimestampPluginSettingTab extends PluginSettingTab {
   plugin: SmartMediaNotesPlugin;
+  private section = 'notes';
 
   constructor(app: App, plugin: SmartMediaNotesPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
 
+  private displayYtdlpSites(container: HTMLElement): () => void {
+    const panel = container.createEl('details', { cls: 'smn-ytdlp-sites' });
+    panel.createEl('summary', { text: 'yt-dlp site settings' });
+    let site: YtdlpSite = 'youtube';
+    new Setting(panel)
+      .setName('Website')
+      .addDropdown(dropdown => dropdown.addOptions(SITE_OPTIONS).setValue(site)
+        .onChange(value => { site = value as YtdlpSite; render(); }));
+    const content = panel.createDiv();
+    const render = () => {
+      content.empty();
+      const settings = this.plugin.settings;
+      const tip = new Setting(content).setDesc(SITE_TIPS[site]);
+      const active = settings.ytdlpSitePreferences?.[site] === true;
+      const details = content.createEl('details');
+      details.createEl('summary', { text: 'Default and recommended arguments' });
+      const preview = details.createDiv({ cls: 'smn-ytdlp-preview' });
+      const update = (enabled: boolean) => {
+        preview.empty();
+        preview.createDiv({ text: 'Shared arguments' });
+        preview.createEl('code', { text: YTDLP_BASE_ARGS.join(' ') });
+        for (const recommended of [false, true]) {
+          const label = recommended ? 'Recommended' : 'SMN default';
+          const selected = recommended === enabled;
+          preview.createDiv({ text: selected ? label + ' · Active' : label, cls: selected ? 'is-active' : '' });
+          const args = ytdlpArgs(site, settings.ytdlpQuality, recommended);
+          preview.createEl('code', { text: '-f "' + args[args.length - 1] + '"' });
+        }
+      };
+      tip.addToggle(toggle => toggle.setValue(active).setTooltip('Use recommended format for ' + SITE_OPTIONS[site])
+        .onChange(async enabled => {
+          settings.ytdlpSitePreferences = { ...settings.ytdlpSitePreferences, [site]: enabled };
+          update(enabled);
+          await this.plugin.saveSettings();
+        }));
+      tip.setName('Use recommended format for ' + SITE_OPTIONS[site]);
+      update(active);
+      content.createDiv({ cls: 'setting-item-description', text: 'Refresh saved links to apply changes.' });
+    };
+    render();
+    return render;
+  }
+
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
 
-    new Setting(containerEl)
+    const nav = containerEl.createDiv({ cls: 'smn-settings-nav', attr: { role: 'tablist', 'aria-label': 'Smart Media Notes settings' } });
+    const panels = new Map<string, HTMLElement>(), buttons = new Map<string, HTMLButtonElement>();
+    const select = (key: string) => {
+      this.section = key;
+      panels.forEach((panel, id) => { panel.hidden = id !== key; });
+      buttons.forEach((button, id) => { button.setAttribute('aria-selected', String(id === key)); button.tabIndex = id === key ? 0 : -1; button.toggleClass('is-active', id === key); });
+      if (key === 'storage') { const panel = panels.get('storage')!; panel.empty(); displayStorageSettings(panel, this.plugin); }
+    };
+    for (const [key, title] of [['notes', 'Markdown notes'], ['media', 'Video & audio'], ['subtitles', 'Subtitles & dictation'], ['books', 'Books'], ['storage', 'Storage']]) {
+      if (key === 'books' && !Platform.isDesktopApp) continue;
+      const button = nav.createEl('button', { text: title, attr: { role: 'tab', id: `smn-settings-tab-${key}`, 'aria-controls': `smn-settings-${key}` } });
+      const panel = containerEl.createDiv({ attr: { id: `smn-settings-${key}`, role: 'tabpanel', 'aria-labelledby': `smn-settings-tab-${key}` } });
+      panels.set(key, panel); buttons.set(key, button);
+      button.addEventListener('click', () => select(key));
+      button.addEventListener('keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault(); const keys = [...buttons.keys()], position = keys.indexOf(key);
+        const next = event.key === 'Home' ? keys[0] : event.key === 'End' ? keys[keys.length - 1] : keys[(position + (event.key === 'ArrowRight' ? 1 : keys.length - 1)) % keys.length];
+        select(next); buttons.get(next)!.focus();
+      });
+    }
+    const mediaEl = panels.get('media')!, subtitleEl = panels.get('subtitles')!;
+    displayNoteSettings(panels.get('notes')!, this.plugin);
+    if (Platform.isDesktopApp) displayBookSettings(panels.get('books')!, this.plugin);
+    new Setting(mediaEl).setName('Video and audio playback').setHeading();
+    new Setting(subtitleEl).setName('Subtitles and dictation').setHeading();
+    select(this.section);
+
+    new Setting(mediaEl)
       .setName("Title")
-      .setDesc(
-        "This title will be printed after opening a video with the hotkey. Use <br> for new lines.",
-      )
+      .setDesc("Inserted by the open video hotkey. Use <br> for a line break.")
       .addText((text) =>
         text
           .setPlaceholder("Enter title template.")
@@ -173,9 +274,8 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("URL Button Color")
-      .setDesc("Pick a color for the url button.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(COLORS)
@@ -186,9 +286,8 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("URL Text Color")
-      .setDesc("Pick a color for the URL text button.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(COLORS)
@@ -199,9 +298,8 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Timestamp Button Color")
-      .setDesc("Pick a color for the timestamp button.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(COLORS)
@@ -212,9 +310,8 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Timestamp Text Color")
-      .setDesc("Pick a color for the timestamp text.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(COLORS)
@@ -225,11 +322,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Forward time seek")
-      .setDesc(
-        "This is the amount of seconds the video will seek forward when pressing the seek forward command.",
-      )
+      .setDesc("Seconds per forward jump.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(TIMES)
@@ -240,11 +335,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Backwards time seek")
-      .setDesc(
-        "This is the amount of seconds the video will seek backwards when pressing the seek backwards command.",
-      )
+      .setDesc("Seconds per backward jump.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(TIMES)
@@ -255,27 +348,10 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
-      .setName("Voice recordings folder")
-      .setDesc(
-        "Saved audio recordings will be written to this vault folder.",
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("Attachments/voice-notes")
-          .setValue(this.plugin.settings.recordingsFolder)
-          .onChange(async (value) => {
-            this.plugin.settings.recordingsFolder =
-              value.trim() || DEFAULT_SETTINGS.recordingsFolder!;
-            await this.plugin.saveSettings();
-          }),
-      );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Subtitle note template")
-      .setDesc(
-        "Use {time} and {text} placeholders when inserting the active subtitle into your note.",
-      )
+      .setDesc("Use {time} and {text}.")
       .addTextArea((text) =>
         text
           .setPlaceholder("> [!quote] {time}\n> {text}")
@@ -287,11 +363,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Subtitle overlay")
-      .setDesc(
-        "Show the current subtitle as an overlay on the video during playback.",
-      )
+      .setDesc("Show the current line during playback.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.showSubtitleOverlay)
@@ -301,11 +375,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Subtitle browser")
-      .setDesc(
-        "Show the scrollable subtitle list panel below the video.",
-      )
+      .setDesc("Show the list below the player.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.showSubtitleBrowser)
@@ -315,11 +387,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Mobile timestamp rail")
-      .setDesc(
-        "On mobile, show a compact timestamp-only rail in the squeezed note pane when the media player opens.",
-      )
+      .setDesc("Show timestamps beside the player.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.showMobileTimestampRail !== false)
@@ -330,11 +400,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Mobile timestamp note preview")
-      .setDesc(
-        "Add an expand button to mobile timestamp rail items so you can preview nearby note content without closing the player.",
-      )
+      .setDesc("Expand a timestamp to preview nearby text.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.showMobileTimestampRailPreview === true)
@@ -344,11 +412,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Timestamp display format")
-      .setDesc(
-        "Controls how timestamp blocks render when a #subhead is present. Old time-only blocks still work.",
-      )
+      .setDesc("Choose how to show #subhead labels.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(TIMESTAMP_DISPLAY_MODES)
@@ -359,9 +425,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Subtitle overlay font size")
-      .setDesc("Controls text size for both video subtitle overlay and audio subtitle banner.")
+      .setDesc("Applies to video and audio.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(FONT_SIZES)
@@ -372,9 +438,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Dictation loop count")
-      .setDesc("How many times to repeat each subtitle segment. 'Infinite' loops until you move to another sentence.")
+      .setDesc("Infinite repeats until you change sentences.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(LOOP_COUNTS)
@@ -385,9 +451,8 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Dictation gap between repeats")
-      .setDesc("Pause between each repeat of a subtitle segment.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(LOOP_GAPS)
@@ -398,27 +463,10 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
-      .setName("Subtitle storage folder")
-      .setDesc(
-        "Imported subtitle files are saved to this vault folder so they sync across devices.",
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("Subtitles")
-          .setValue(this.plugin.settings.subtitleStorageFolder)
-          .onChange(async (value) => {
-            this.plugin.settings.subtitleStorageFolder =
-              value.trim() || DEFAULT_SETTINGS.subtitleStorageFolder!;
-            await this.plugin.saveSettings();
-          }),
-      );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("RSS subscriptions")
-      .setDesc(
-        "One per line. Use `Title | URL` or just the RSS URL. These feeds appear in the right sidebar library.",
-      )
+      .setDesc("One URL or Title | URL per line.")
       .addTextArea((text) =>
         text
           .setPlaceholder(
@@ -433,7 +481,7 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Video formats")
       .setDesc(
         "Comma-separated video file extensions (no dots).",
@@ -448,7 +496,7 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Audio formats")
       .setDesc(
         "Comma-separated audio file extensions (no dots).",
@@ -463,25 +511,19 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
-      .setName("Experimental Bilibili direct playback")
-      .setDesc(
-        "Try to resolve Bilibili video pages to direct browser-playable media before falling back to the embedded player.",
-      )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.experimentalBilibiliDirectPlayback)
-          .onChange(async (value) => {
-            this.plugin.settings.experimentalBilibiliDirectPlayback = value;
-            await this.plugin.saveSettings();
-          }),
-      );
+    new Setting(mediaEl)
+      .setName("Bilibili playback")
+      .setDesc("Default for pasted links and saved items without an override.")
+      .addDropdown(dropdown => dropdown.addOptions(bilibiliModes).setValue(this.plugin.settings.bilibiliPlayback)
+        .onChange(async value => {
+          this.plugin.settings.bilibiliPlayback = value as BilibiliMode;
+          await this.plugin.saveSettings();
+          await this.plugin.refreshLibraryView();
+        }));
 
-    new Setting(containerEl)
-      .setName("Bilibili cookie (experimental)")
-      .setDesc(
-        "Optional. Stored locally in this plugin's data. Use only on your own device; cookies are sensitive login credentials.",
-      )
+    new Setting(mediaEl)
+      .setName("Bilibili cookie")
+      .setDesc("Only for Cookie playback. Stored in plugin data. Keep private.")
       .addText((text) => {
         text.inputEl.type = "password";
         text
@@ -493,11 +535,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           });
       });
 
-    new Setting(containerEl)
-      .setName("Use yt-dlp direct URL map")
-      .setDesc(
-        "When enabled, supported HTTP video page links use previously resolved yt-dlp direct URLs when the cached URL has not expired. Falls back when unavailable.",
-      )
+    new Setting(mediaEl)
+      .setName("Use cached direct URLs")
+      .setDesc("Links can expire or fail on another network.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.directPlayback)
@@ -507,11 +547,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("yt-dlp executable path")
-      .setDesc(
-        "Desktop only. Used by the command 'Resolve direct URL with yt-dlp'. Example: yt-dlp or C:\\tools\\yt-dlp.exe.",
-      )
+      .setDesc("Desktop only. Enter a command or full path.")
       .addText((text) =>
         text
           .setPlaceholder("yt-dlp")
@@ -522,26 +560,26 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
-      .setName("yt-dlp default quality")
-      .setDesc(
-        "Preferred quality for resolved direct URLs. If unavailable, the command falls back to automatic format discovery.",
-      )
+    let updateSitePreview: (() => void) | undefined;
+    new Setting(mediaEl)
+      .setName("Direct URL quality")
+      .setDesc("Maximum video height for yt-dlp.")
       .addDropdown((dropdown) =>
         dropdown
           .addOptions(YTDLP_QUALITY_OPTIONS)
           .setValue(this.plugin.settings.ytdlpQuality || "auto")
           .onChange(async (value) => {
             this.plugin.settings.ytdlpQuality = value;
+            updateSitePreview?.();
             await this.plugin.saveSettings();
           }),
       );
 
-    new Setting(containerEl)
+    if (Platform.isDesktopApp) updateSitePreview = this.displayYtdlpSites(mediaEl);
+
+    new Setting(mediaEl)
       .setName("Media folders")
-      .setDesc(
-        "One path per line. Supports vault folders and Windows folder paths. These folders appear in the right sidebar library.",
-      )
+      .setDesc("One vault folder or Windows path per line.")
       .addTextArea((text) =>
         text
           .setPlaceholder(
@@ -558,11 +596,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(mediaEl)
       .setName("Auto insert library note")
-      .setDesc(
-        "When enabled, clicking a Smart Media Library item also inserts the timestamp-url block and source line into the active markdown editor.",
-      )
+      .setDesc("Insert the source and timestamp-url when opening a library item.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.autoInsertLibraryNote)
@@ -572,11 +608,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Include subtitle with timestamp")
-      .setDesc(
-        "When inserting a timestamp, also insert the corresponding subtitle text (useful for language learning).",
-      )
+      .setDesc("Append the current subtitle.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.includeSubtitleWithTimestamp)
@@ -586,11 +620,9 @@ export class TimestampPluginSettingTab extends PluginSettingTab {
           }),
       );
 
-    new Setting(containerEl)
+    new Setting(subtitleEl)
       .setName("Timestamp + subtitle template")
-      .setDesc(
-        "Template for the subtitle line appended after the timestamp code block. Use {time} and {text} placeholders.",
-      )
+      .setDesc("Use {time} and {text} below the timestamp.")
       .addTextArea((text) =>
         text
           .setPlaceholder("> {time} {text}")

@@ -150,7 +150,7 @@ export class TranscriptBlock extends MarkdownRenderChild {
     let fontSize = 15;
     const resize = (delta: number): void => {
       fontSize = Math.min(22, Math.max(12, fontSize + delta));
-      card.style.setProperty("--smn-transcript-font-size", `${fontSize}px`);
+      card.setCssProps({ "--smn-transcript-font-size": `${fontSize}px` });
       smaller.disabled = fontSize === 12;
       larger.disabled = fontSize === 22;
     };

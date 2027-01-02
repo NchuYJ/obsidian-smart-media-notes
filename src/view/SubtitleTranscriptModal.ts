@@ -16,6 +16,7 @@ export class SubtitleTranscriptModal extends Modal {
   }
 
   onOpen(): void {
+    this.contentEl.addClass('smn-dialog');
     const { contentEl } = this;
     contentEl.createEl("h3", { text: "Insert subtitle reader" });
     if (!this.source) {

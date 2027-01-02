@@ -7,7 +7,7 @@ const config = {
   entryPoints: ["src/main.ts"],
   bundle: true,
   outfile: "main.js",
-  external: ["obsidian"],
+  external: ["obsidian", "electron", "@electron/remote", "node:*", "@codemirror/state", "@codemirror/view"],
   format: "cjs",
   platform: "browser",
   target: "es2018",

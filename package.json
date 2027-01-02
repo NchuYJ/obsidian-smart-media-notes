@@ -1,13 +1,14 @@
 {
   "name": "obsidian-smart-media-notes",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Video and audio note-taking with timestamps, subtitles, media library management, and optional yt-dlp direct playback sync.",
   "main": "main.js",
   "scripts": {
-    "dev": "node esbuild.config.js",
-    "build": "node esbuild.config.js production",
     "check:english": "node tests/check-english.cjs",
-    "test": "node --test tests/transcript.test.cjs"
+    "dev": "node esbuild.config.js",
+    "build": "npm run typecheck && node esbuild.config.js production",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/transcript.test.cjs tests/documents.test.cjs tests/voice.test.cjs tests/notes.test.cjs tests/bookAnnotations.test.cjs tests/libraryUi.test.cjs tests/annotationGroups.test.cjs tests/media.test.cjs"
   },
   "keywords": [
     "obsidian",
@@ -19,14 +20,23 @@
   "author": "Jing",
   "license": "MIT",
   "dependencies": {
+    "fflate": "^0.8.4",
     "hls.js": "^1.6.16",
+    "markdown-it": "^15.3.0",
     "react": "^18.1.0",
-    "react-dom": "^18.1.0"
+    "react-dom": "^18.1.0",
+    "turndown": "^7.2.5"
   },
   "devDependencies": {
+    "@codemirror/state": "^6.5.0",
+    "@codemirror/view": "^6.38.6",
+    "@types/markdown-it": "^14.2.0",
+    "@types/node": "^22.20.8",
     "@types/react": "^18.0.0",
     "@types/react-dom": "^18.0.0",
-    "esbuild": "^0.17.0",
+    "@types/turndown": "^5.0.6",
+    "esbuild": "0.28.2",
+    "linkedom": "^0.18.15",
     "obsidian": "latest",
     "typescript": "^5.0.0"
   }
