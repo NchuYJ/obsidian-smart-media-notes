@@ -55,6 +55,7 @@ import {
   isPlayableMedia,
   isBilibiliUrl,
   MEDIA_EXTENSIONS,
+  MEDIA_URL_EXTENSION_RE,
   isAudioFile,
   isHlsUrl,
   setMediaFormats,
@@ -163,6 +164,18 @@ function buildTimestampBlockFromSelection(selection: string): string | null {
     .map((seconds) => formatSecondsAsTimestamp(seconds));
   if (!normalized.length) return null;
   return "```timestamp\n" + normalized.join("\n") + "\n```\n";
+}
+
+function vaultMediaPath(source: string): string | null {
+  const path = source.replace(/^vault:\/\//, "");
+  if (/^(?:[a-z][a-z\d+.-]*:|__system__:|[\\/])/i.test(path)) return null;
+  return MEDIA_URL_EXTENSION_RE.test(path) ? path : null;
+}
+
+function matchesSavedMedia(entry: TimestampEntry, url: string, notePath: string): boolean {
+  if (entry.notePath !== notePath) return false;
+  // Older entries stored a device-specific resource URL alongside the vault path.
+  return entry.url === url || (entry.displayPath === url && !!vaultMediaPath(url) && !/^https?:/i.test(entry.url));
 }
 
 export default class SmartMediaNotesPlugin extends Plugin {
@@ -411,7 +424,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
             );
           }
           this.editor = editor;
-          void this.trackTimestamp(resolved.playableUrl, {
+          void this.trackTimestamp(resolved.vaultFile?.path ?? resolved.playableUrl, {
             displayPath: resolved.displayPath,
             sourceLabel: resolved.isVaultFile ? "Vault" : resolved.isSystemFile ? "System" : "URL",
             title:
@@ -1052,22 +1065,24 @@ export default class SmartMediaNotesPlugin extends Plugin {
         isSystemFile: true,
       };
     }
-    if (isPlayableMedia(trimmed)) {
-      return { playableUrl: trimmed, displayPath: trimmed, isVaultFile: false };
-    }
-    const file = this.app.vault.getAbstractFileByPath(trimmed);
-    if (file instanceof TFile && MEDIA_EXTENSIONS.includes(file.extension.toLowerCase())) {
+    // Bare filenames pass isPlayableMedia too, but need a device-specific resource URL.
+    const path = vaultMediaPath(trimmed);
+    const file = path && this.app.vault.getAbstractFileByPath(path);
+    if (file instanceof TFile) {
       try {
         const resourceUrl = this.app.vault.getResourcePath(file);
         return {
           playableUrl: resourceUrl,
-          displayPath: trimmed,
+          displayPath: file.path,
           isVaultFile: true,
           vaultFile: file,
         };
       } catch {
-        // ignore
+        return null;
       }
+    }
+    if (isPlayableMedia(trimmed)) {
+      return { playableUrl: trimmed, displayPath: trimmed, isVaultFile: false };
     }
     return null;
   }
@@ -2558,36 +2573,52 @@ export default class SmartMediaNotesPlugin extends Plugin {
     },
     options?: { skipInsert?: boolean; directPlaybackOverride?: PlaybackOverride },
   ): Promise<void> {
+    const path = vaultMediaPath(url) ?? (/^https?:/i.test(url) ? null : vaultMediaPath(meta.displayPath || ""));
+    let playbackUrl = url;
+    if (vaultFile) {
+      playbackUrl = this.app.vault.getResourcePath(vaultFile);
+    } else if (path) {
+      const resolved = this.resolveMediaUrl(path);
+      if (!resolved?.vaultFile) {
+        new Notice(`Cannot open vault media: ${path}`);
+        return;
+      }
+      vaultFile = resolved.vaultFile;
+      playbackUrl = resolved.playableUrl;
+    }
+    const source = vaultFile?.path ?? url;
     const editor = this.getActiveEditor();
+    const sourceNote = this.app.workspace.getActiveFile();
     if (editor && this.settings.autoInsertLibraryNote && !options?.skipInsert) {
       this.editor = editor;
-      editor.replaceSelection(this.buildLibraryNote(url, meta || {}));
+      editor.replaceSelection(this.buildLibraryNote(source, meta));
     }
     await this.activateView(
-      vaultFile
-        ? this.app.vault.getResourcePath(vaultFile)
-        : url,
-      editor!,
+      playbackUrl,
+      editor,
       vaultFile || null,
       {
         alias: meta.title,
-        sourceUrl: meta.displayPath || url,
-        displayPath: meta.displayPath || url,
+        sourceUrl: meta.displayPath || source,
+        displayPath: meta.displayPath || source,
         directPlaybackOverride: options?.directPlaybackOverride,
       },
     );
     // Track this media in the saved media collection
-    await this.trackTimestamp(url, {
-      displayPath: meta.displayPath || url,
-      sourceLabel: meta.sourceLabel || "",
-      title: meta.title || meta.displayPath || url,
-    });
+    await this.trackTimestamp(source, {
+      displayPath: meta.displayPath || source,
+      sourceLabel: vaultFile && (!meta.sourceLabel || meta.sourceLabel === "URL") ? "Vault" : meta.sourceLabel,
+      title: meta.title || meta.displayPath || source,
+    }, sourceNote);
     await this.refreshLibraryView();
   }
 
   // ---- Timestamp collection ----
-  async trackTimestamp(url: string, _meta: { displayPath?: string; sourceLabel?: string; title?: string; }): Promise<void> {
-    const activeFile = this.app.workspace.getActiveFile();
+  async trackTimestamp(
+    url: string,
+    _meta: { displayPath?: string; sourceLabel?: string; title?: string; },
+    activeFile = this.app.workspace.getActiveFile(),
+  ): Promise<void> {
     const notePath = activeFile?.path || "";
     const entry: TimestampEntry = {
       url: url,
@@ -2614,7 +2645,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
 
     // Deduplicate by url+notePath
     const existing = collection.findIndex(
-      (e) => e.url === entry.url && e.notePath === entry.notePath
+      (e) => matchesSavedMedia(e, entry.url, entry.notePath)
     );
     if (existing >= 0) {
       // Merge frontmatter tags with existing manual tags
@@ -2650,7 +2681,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
           const blockUrl = parsedBlock.url;
           const blockAlias = parsedBlock.alias;
           const resolved = this.resolveMediaUrl(blockUrl);
-          const url = resolved ? resolved.playableUrl : (/^https?:\/\//i.test(blockUrl) ? blockUrl : "");
+          const url = resolved?.vaultFile?.path ?? resolved?.playableUrl ?? (/^https?:\/\//i.test(blockUrl) ? blockUrl : "");
           if (!url) continue;
 
           const key = url + "|" + file.path;
@@ -2659,7 +2690,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
 
           // Find existing entry to preserve manual tags
           const existing = collection.find(
-            (e) => e.url === url && e.notePath === file.path
+            (e) => matchesSavedMedia(e, url, file.path)
           );
 
           // Get frontmatter tags
@@ -2704,7 +2735,7 @@ export default class SmartMediaNotesPlugin extends Plugin {
       leaf = this.app.workspace.getRightLeaf(false)!;
       await leaf.setViewState({ type: LIBRARY_VIEW, active: true });
     }
-    this.app.workspace.revealLeaf(leaf);
+    await this.app.workspace.revealLeaf(leaf);
     if (leaf.view instanceof MediaLibraryView) {
       await leaf.view.render();
     }
@@ -2719,18 +2750,39 @@ export default class SmartMediaNotesPlugin extends Plugin {
     }
   }
 
-  async getOrCreateVideoLeaf(): Promise<WorkspaceLeaf> {
-    let leaf = this.app.workspace.getLeavesOfType(VIDEO_VIEW)[0];
-    if (leaf) return leaf;
-    const libraryLeaf =
-      this.app.workspace.getLeavesOfType(LIBRARY_VIEW)[0];
-    if (libraryLeaf) {
-      leaf = this.app.workspace.createLeafBySplit(libraryLeaf, "vertical");
-    } else {
-      leaf = this.app.workspace.getRightLeaf(false)!;
-    }
-    await leaf.setViewState({ type: VIDEO_VIEW, active: true });
-    return leaf;
+  async getOrCreateVideoLeaf(): Promise<WorkspaceLeaf | null> {
+    const workspace = this.app.workspace;
+    const players = workspace.getLeavesOfType(VIDEO_VIEW);
+    const existing = players.find(leaf => leaf.view instanceof VideoView) ?? players[0];
+    const library = workspace.getLeavesOfType(LIBRARY_VIEW)[0];
+    const splitLibrary = library && !(Platform.isIosApp && Platform.isTablet);
+
+    const open = async (useTab: boolean): Promise<WorkspaceLeaf | null> => {
+      let leaf = useTab ? null : existing;
+      try {
+        if (!leaf) {
+          if (useTab) leaf = workspace.getLeaf("tab");
+          else if (splitLibrary) leaf = workspace.createLeafBySplit(library, "vertical");
+          else leaf = workspace.getRightLeaf(false);
+          if (!leaf) return null;
+          await leaf.setViewState({ type: VIDEO_VIEW, active: true });
+        }
+        // Restored tabs may still contain a DeferredView until revealLeaf resolves.
+        await workspace.revealLeaf(leaf);
+        if (leaf.view instanceof VideoView) return leaf;
+      } catch {
+        // A mobile drawer may reject a split or fail to reveal the player.
+      }
+      if (leaf && leaf !== existing && [VIDEO_VIEW, "empty"].includes(leaf.getViewState().type)) {
+        leaf.detach();
+      }
+      return null;
+    };
+
+    let player = await open(false);
+    if (!player && Platform.isMobileApp) player = await open(true);
+    if (!player) new Notice("Could not open the Smart Media Notes player. Reopen the media library and try again.");
+    return player;
   }
 
   async startVoiceRecording(): Promise<void> {
@@ -2755,6 +2807,15 @@ export default class SmartMediaNotesPlugin extends Plugin {
     },
   ): Promise<void> {
     let resolvedUrl = url;
+    if (!vaultFile && vaultMediaPath(url)) {
+      const resolved = this.resolveMediaUrl(url);
+      if (!resolved?.vaultFile) {
+        new Notice(`Cannot open vault media: ${url}`);
+        return;
+      }
+      vaultFile = resolved.vaultFile;
+      resolvedUrl = resolved.playableUrl;
+    }
     let systemPath: string | null = null;
     if (url.startsWith("__system__:")) {
       systemPath = url.slice(11);
@@ -2812,120 +2873,123 @@ export default class SmartMediaNotesPlugin extends Plugin {
         new Notice("Bilibili Cookie playback unavailable. Opening the original page.");
       }
     }
-    if (!this.app.workspace.getLeavesOfType(VIDEO_VIEW).some((leaf) =>
-      leaf.view instanceof VideoView && leaf.view.currentEphemeralState?.url === resolvedUrl)) {
+    const leaf = await this.getOrCreateVideoLeaf();
+    if (!leaf || !(leaf.view instanceof VideoView)) return;
+    const playerView = leaf.view;
+    if (playerView.currentEphemeralState?.url !== resolvedUrl) {
       this.player = null;
       this.setPlaying = null;
     }
     this.currentUrl = resolvedUrl;
-    this.currentUrlKey = systemPath || isBilibiliUrl(url) || usedDirectUrl ? url : resolvedUrl;
+    this.currentUrlKey = vaultFile?.path ?? (systemPath || isBilibiliUrl(url) || usedDirectUrl ? url : resolvedUrl);
     this.currentUrlCanSeek = usedDirectUrl || isBilibiliDirectAttempt || (!isYouTubeUrl(url) && !bili);
     this.currentMediaAlias = mediaContext?.alias || "";
     this.currentMediaSourceUrl = mediaContext?.sourceUrl || url;
     this.currentMediaDisplayPath = mediaContext?.displayPath || mediaContext?.sourceUrl || url;
     this.currentMediaVaultFile = vaultFile;
-    const playbackSession = this.transcriptPlayback.begin(this.getSubtitleAliasKeys(url, vaultFile), mediaContext?.startTime ?? this.settings.urlStartTimeMap.get(url) ?? 0);
+    const resumeKey = vaultFile?.path ?? url;
+    const start = mediaContext?.startTime ?? this.settings.urlStartTimeMap.get(resumeKey)
+      ?? this.settings.urlStartTimeMap.get(url) ?? 0;
+    const playbackSession = this.transcriptPlayback.begin(this.getSubtitleAliasKeys(url, vaultFile), start);
     this.editor = editor;
-    await this.showMobileTimestampRail(editor);
-
-    const videoLeaf = await this.getOrCreateVideoLeaf();
-    this.app.workspace.revealLeaf(videoLeaf);
-
-    const leaves = this.app.workspace.getLeavesOfType(VIDEO_VIEW);
-    for (const leaf of leaves) {
-      if (leaf.view instanceof VideoView) {
-        const subs = await this.getSubtitlesForUrl(url, vaultFile);
-        const audio = (directEntry && playbackTracks(directEntry).audioOnly) || isAudioFile(url) ||
-          (systemPath ? isAudioFile(systemPath) : false) ||
-          (vaultFile?.extension
-            ? !getVideoFormats().includes(vaultFile.extension.toLowerCase())
-            : false);
-        const isCurrentPlayer = () => this.currentUrl === resolvedUrl && leaf.view instanceof VideoView &&
-          leaf.view.currentEphemeralState?.setupError === state.setupError;
-        const state: VideoEphemeralState = {
-          url: resolvedUrl,
-          setupPlayer: (player, setPlaying) => {
-            this.player = player;
-            this.setPlaying = setPlaying;
-          },
-          setupError: (err: string) => {
-            if (!isCurrentPlayer()) return;
-            if (isBilibiliDirectAttempt) {
-              new Notice("Bilibili direct playback failed. Falling back to embedded player.");
-              void this.activateView(url, editor, vaultFile, { ...mediaContext, directPlaybackOverride: false });
-              return;
-            }
-            if (usedDirectUrl) {
-              new Notice(`${err} Switching to Original playback.`, 12000);
-              void this.invalidateDirectUrl(
-                url,
-                [mediaContext?.sourceUrl, mediaContext?.displayPath],
-                err,
-                directEntry,
-              ).finally(() => {
-                if (!isCurrentPlayer()) return;
-                void this.activateView(url, editor, vaultFile, {
-                  ...mediaContext,
-                  directPlaybackOverride: false,
-                });
-              });
-              return;
-            }
-            if (state.isHls || isHlsUrl(resolvedUrl)) {
-              new Notice(err, 12000);
-              return;
-            }
-            if (editor) {
-              editor.replaceSelection(
-                editor.getSelection() +
-                  `\n> [!error] Streaming Error \n> ${err}\n`,
-              );
-            }
-          },
-          saveTimeOnUnload: async () => {
-            this.transcriptPlayback.stop(playbackSession);
-            if (this.player) {
-              this.settings.urlStartTimeMap.set(
-                url,
-                Number(this.player.getCurrentTime().toFixed(0)),
-              );
-            }
-            this.clearMobileTimestampRail();
-            await this.saveSettings();
-          },
-          start: mediaContext?.startTime ?? ~~(this.settings.urlStartTimeMap.get(url) || 0),
-          subtitles: subs,
-          onSubtitleChange: this.setCurrentSubtitle.bind(this),
-          onPlaybackTimeChange: (seconds) => this.transcriptPlayback.update(playbackSession, seconds),
-          showSubtitleOverlay:
-            this.settings.showSubtitleOverlay !== false,
-          showSubtitleBrowser:
-            this.settings.showSubtitleBrowser !== false,
-          subtitleOverlayFontSize:
-            this.settings.subtitleOverlayFontSize || "large",
-          dictationMode: this.dictationMode,
-          dictationLoopCount: parseFloat(this.settings.dictationLoopCount) || 0,
-          dictationLoopGap: parseFloat(this.settings.dictationLoopGap) || 0.5,
-          playlist: vaultFile
-            ? this.buildPlaylist(vaultFile)
-            : null,
-          onNavigatePlaylist: async (file) => {
-            const newUrl = this.app.vault.getResourcePath(file);
-            await this.activateView(newUrl, this.editor, file, {
-              alias: file.basename,
-              sourceUrl: file.path,
-              displayPath: file.path,
-            });
-          },
-          isAudio: audio,
-          forceNativePlayer: usedDirectUrl || isBilibiliDirectAttempt,
-          audioUrl: directEntry && playbackTracks(directEntry).companion,
-          isHls: directEntry?.mediaKind === 'hls',
-        };
-        leaf.setEphemeralState(state);
-        void this.saveSettings();
-      }
+    try {
+      await this.showMobileTimestampRail(editor);
+    } catch {
+      this.clearMobileTimestampRail();
+      new Notice("The timestamp rail could not load. Opening the player without it.");
     }
+
+    const subs = await this.getSubtitlesForUrl(url, vaultFile);
+    if (leaf.view !== playerView || this.currentUrl !== resolvedUrl) return;
+    const audio = (directEntry && playbackTracks(directEntry).audioOnly) || isAudioFile(url) ||
+      (systemPath ? isAudioFile(systemPath) : false) ||
+      (vaultFile?.extension
+        ? !getVideoFormats().includes(vaultFile.extension.toLowerCase())
+        : false);
+    const isCurrentPlayer = () => this.currentUrl === resolvedUrl && leaf.view instanceof VideoView &&
+      leaf.view.currentEphemeralState?.setupError === state.setupError;
+    const state: VideoEphemeralState = {
+      url: resolvedUrl,
+      setupPlayer: (player, setPlaying) => {
+        this.player = player;
+        this.setPlaying = setPlaying;
+      },
+      setupError: (err: string) => {
+        if (!isCurrentPlayer()) return;
+        if (isBilibiliDirectAttempt) {
+          new Notice("Bilibili direct playback failed. Falling back to embedded player.");
+          void this.activateView(url, editor, vaultFile, { ...mediaContext, directPlaybackOverride: false });
+          return;
+        }
+        if (usedDirectUrl) {
+          new Notice(`${err} Switching to Original playback.`, 12000);
+          void this.invalidateDirectUrl(
+            url,
+            [mediaContext?.sourceUrl, mediaContext?.displayPath],
+            err,
+            directEntry,
+          ).finally(() => {
+            if (!isCurrentPlayer()) return;
+            void this.activateView(url, editor, vaultFile, {
+              ...mediaContext,
+              directPlaybackOverride: false,
+            });
+          });
+          return;
+        }
+        if (vaultFile || state.isHls || isHlsUrl(resolvedUrl)) {
+          new Notice(err, 12000);
+          return;
+        }
+        if (editor) {
+          editor.replaceSelection(
+            editor.getSelection() +
+              `\n> [!error] Streaming Error \n> ${err}\n`,
+          );
+        }
+      },
+      saveTimeOnUnload: async () => {
+        this.transcriptPlayback.stop(playbackSession);
+        if (this.player) {
+          this.settings.urlStartTimeMap.set(
+            resumeKey,
+            Number(this.player.getCurrentTime().toFixed(0)),
+          );
+        }
+        this.clearMobileTimestampRail();
+        await this.saveSettings();
+      },
+      start,
+      subtitles: subs,
+      onSubtitleChange: this.setCurrentSubtitle.bind(this),
+      onPlaybackTimeChange: (seconds) => this.transcriptPlayback.update(playbackSession, seconds),
+      showSubtitleOverlay:
+        this.settings.showSubtitleOverlay !== false,
+      showSubtitleBrowser:
+        this.settings.showSubtitleBrowser !== false,
+      subtitleOverlayFontSize:
+        this.settings.subtitleOverlayFontSize || "large",
+      dictationMode: this.dictationMode,
+      dictationLoopCount: parseFloat(this.settings.dictationLoopCount) || 0,
+      dictationLoopGap: parseFloat(this.settings.dictationLoopGap) || 0.5,
+      playlist: vaultFile
+        ? this.buildPlaylist(vaultFile)
+        : null,
+      onNavigatePlaylist: async (file) => {
+        const newUrl = this.app.vault.getResourcePath(file);
+        await this.activateView(newUrl, this.editor, file, {
+          alias: file.basename,
+          sourceUrl: file.path,
+          displayPath: file.path,
+        });
+      },
+      isAudio: audio,
+      forceNativePlayer: usedDirectUrl || isBilibiliDirectAttempt,
+      audioUrl: directEntry && playbackTracks(directEntry).companion,
+      isHls: directEntry?.mediaKind === 'hls',
+    };
+    leaf.setEphemeralState(state);
+    void this.saveSettings();
   }
 
   // ---- Settings persistence ----

@@ -6,6 +6,11 @@ The project started on 2026-05-14 and was developed over two days of intensive i
 
 ---
 
+## [1.5.2] — January 2, 2027
+
+- Fixed a problem that could leave the player unopened on iPad. On mobile, the player can now open in a main tab if the sidebar fails to load.
+- Fixed local audio playback from note buttons and Saved Media. Vault files and playback positions now use vault paths so the player can resolve the file on each device.
+
 ## [1.5.1] — January 2, 2027
 
 - Removed a regular expression in the voice note parser that could prevent the plugin from loading on iOS versions earlier than 16.4.

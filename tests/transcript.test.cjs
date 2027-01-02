@@ -377,6 +377,174 @@ test('saved desktop file paths reopen through system-file resolution', async () 
   assert.equal(activations[0][3].startTime, 1.25);
 });
 
+function tabletFixture() {
+  const fixture = pluginFixture();
+  const { plugin, leaves, VideoView, obsidian } = fixture;
+  Object.assign(obsidian.Platform, { isIosApp: true, isMobileApp: true, isDesktopApp: false, isTablet: true });
+  const note = new obsidian.TFile('Lesson.md');
+  let activeFile = note;
+  const library = { view: {} };
+  const workspace = plugin.app.workspace;
+  const opened = [];
+  function createPlayer(location) {
+    opened.push(location);
+    const leaf = {
+      view: {},
+      async setViewState({ type }) {
+        assert.equal(type, 'video-view');
+        leaves.push(leaf);
+      },
+      getViewState: () => ({ type: 'video-view' }),
+      setEphemeralState(state) { leaf.view.currentEphemeralState = state; },
+      detach() { leaves.splice(leaves.indexOf(leaf), 1); },
+    };
+    return leaf;
+  }
+  Object.assign(workspace, {
+    getActiveViewOfType: () => null,
+    getActiveFile: () => activeFile,
+    getLeavesOfType: type => type === 'video-view' ? leaves : type === 'smart-media-library-view' ? [library] : [],
+    getRightLeaf: split => createPlayer(split ? 'split' : 'sidebar'),
+    createLeafBySplit: () => createPlayer('split'),
+    getLeaf: where => createPlayer(where),
+    async revealLeaf(leaf) {
+      await new Promise(resolve => setImmediate(resolve));
+      activeFile = null;
+      if (!(leaf.view instanceof VideoView)) leaf.view = Object.create(VideoView.prototype);
+    },
+  });
+  plugin.saveSettings = async () => {};
+  plugin.getSubtitlesForUrl = async () => [];
+  return { ...fixture, workspace, opened };
+}
+
+test('a timestamp-url for Test.wav resolves to the vault resource, not a relative browser URL', async () => {
+  const { plugin, files, obsidian, leaves, notices } = tabletFixture();
+  const audio = new obsidian.TFile('Test.wav');
+  files.set(audio.path, audio);
+  const resolved = plugin.resolveMediaUrl(audio.path);
+  assert.equal(resolved.vaultFile, audio);
+  assert.equal(resolved.isVaultFile, true);
+  assert.equal(resolved.playableUrl, 'app://local/Test.wav');
+  await plugin.activateView(resolved.playableUrl, null, audio);
+  const state = leaves[0].view.currentEphemeralState;
+  assert.equal(state.isAudio, true);
+  assert.equal(state.url, resolved.playableUrl);
+  state.setupError('Audio unavailable');
+  assert.match(notices[0], /Audio unavailable/);
+});
+
+test('saved vault audio keeps its path and tags and gets a fresh URL on each device', async () => {
+  const { plugin, files, obsidian, leaves } = tabletFixture();
+  const audio = new obsidian.TFile('Music/第一课 1.mp3');
+  const note = new obsidian.TFile('Lesson.md');
+  files.set(audio.path, audio);
+  const old = { url: 'app://desktop/old.mp3', displayPath: audio.path, notePath: note.path, tags: ['listen'] };
+  plugin.settings.timestampCollection = [old];
+  plugin.app.vault.getMarkdownFiles = () => [note];
+  plugin.app.vault.read = async () => '```timestamp-url\nListen | ' + audio.path + '\n```';
+  await plugin.reconcileTimestampCollection();
+  const [saved] = plugin.settings.timestampCollection;
+  assert.equal(saved.url, audio.path);
+  assert.equal(saved.sourceLabel, 'Vault');
+  assert.deepEqual(saved.tags, ['listen']);
+  plugin.settings.urlStartTimeMap.set(saved.url, 3);
+  plugin.app.vault.getResourcePath = () => 'capacitor://localhost/resource/123';
+  await plugin.openLibraryMedia(saved.url, null, saved);
+  const state = leaves[0].view.currentEphemeralState;
+  assert.equal(state.url, 'capacitor://localhost/resource/123');
+  assert.equal(state.isAudio, true);
+  assert.equal(state.start, 3);
+  assert.equal(plugin.currentMediaVaultFile, audio);
+  plugin.player = { getCurrentTime: () => 6 };
+  await state.saveTimeOnUnload();
+  assert.equal(plugin.settings.urlStartTimeMap.get(audio.path), 6);
+});
+
+test('opening an old library entry refreshes the device URL without duplicating the saved item', async () => {
+  const { plugin, files, obsidian, leaves } = tabletFixture();
+  const audio = new obsidian.TFile('Test.wav');
+  files.set(audio.path, audio);
+  const old = { url: 'app://old-device/Test.wav', displayPath: audio.path, notePath: 'Lesson.md', tags: ['old'] };
+  plugin.settings.timestampCollection = [old];
+  await plugin.openLibraryMedia(old.url, null, old);
+  assert.equal(leaves[0].view.currentEphemeralState.url, 'app://local/Test.wav');
+  assert.equal(plugin.settings.timestampCollection.length, 1);
+  assert.equal(plugin.settings.timestampCollection[0].url, audio.path);
+  assert.deepEqual(plugin.settings.timestampCollection[0].tags, ['old']);
+});
+
+test('missing vault audio reports an error and remote audio never resolves to a local namesake', async () => {
+  const { plugin, files, obsidian, leaves, notices } = tabletFixture();
+  await plugin.openLibraryMedia('Missing.wav', null, {});
+  assert.equal(leaves.length, 0);
+  assert.match(notices[0], /Missing\.wav/);
+  const file = new obsidian.TFile('Test.wav');
+  files.set(file.path, file);
+  const remote = 'https://example.com/Test.wav';
+  await plugin.openLibraryMedia(remote, null, { displayPath: file.path });
+  assert.equal(leaves[0].view.currentEphemeralState.url, remote);
+  assert.equal(plugin.currentMediaVaultFile, null);
+});
+
+test('iPad opens a separate sidebar player and waits for a deferred view on reuse', async () => {
+  const { plugin, leaves, opened, notices } = tabletFixture();
+  const stream = 'https://hls.ted.com/project_masters/12125/manifest.m3u8';
+  await plugin.openLibraryMedia(stream, null, {});
+  assert.deepEqual(opened, ['sidebar']);
+  assert.equal(leaves[0].view.currentEphemeralState.url, stream);
+  assert.equal(plugin.settings.timestampCollection[0].notePath, 'Lesson.md');
+  leaves[0].view = {};
+  await plugin.openLibraryMedia('https://example.com/audio.mp3', null, {});
+  assert.equal(leaves[0].view.currentEphemeralState.isAudio, true);
+  assert.deepEqual(opened, ['sidebar']);
+  assert.deepEqual(notices, []);
+});
+
+test('iPad falls back to a main tab when the sidebar does not load the player', async () => {
+  const { plugin, workspace, opened, leaves } = tabletFixture();
+  const reveal = workspace.revealLeaf;
+  workspace.revealLeaf = async leaf => { if (opened.length > 1) await reveal(leaf); };
+  const url = 'https://example.com/lesson.mp3';
+  await plugin.activateView(url, null);
+  assert.deepEqual(opened, ['sidebar', 'tab']);
+  assert.equal(leaves.length, 1);
+  assert.equal(leaves[0].view.currentEphemeralState.url, url);
+});
+
+test('an unavailable drawer and a failed timestamp rail do not block mobile playback', async () => {
+  const { plugin, workspace, opened, leaves, notices } = tabletFixture();
+  workspace.getRightLeaf = () => null;
+  plugin.showMobileTimestampRail = async () => { throw new Error('Note unavailable'); };
+  const url = 'https://example.com/lesson.m3u8';
+  await plugin.activateView(url, null);
+  assert.deepEqual(opened, ['tab']);
+  assert.equal(leaves[0].view.currentEphemeralState.url, url);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /timestamp rail/);
+});
+
+test('iPhone and desktop retain the existing library split layout', async () => {
+  for (const ios of [true, false]) {
+    const { plugin, obsidian, opened, leaves } = tabletFixture();
+    Object.assign(obsidian.Platform, { isIosApp: ios, isMobileApp: ios, isDesktopApp: !ios, isTablet: false });
+    await plugin.activateView('https://example.com/lesson.mp3', null);
+    assert.deepEqual(opened, ['split']);
+    assert.equal(leaves[0].view.currentEphemeralState.isAudio, true);
+  }
+});
+
+test('a failed player open reports the problem without closing an existing view', async () => {
+  const { plugin, workspace, leaves, notices } = tabletFixture();
+  const existing = { view: {} };
+  leaves.push(existing);
+  workspace.revealLeaf = async () => { throw new Error('Cannot reveal'); };
+  await plugin.activateView('https://example.com/lesson.mp3', null);
+  assert.deepEqual(leaves, [existing]);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /player/i);
+});
+
 test('Bilibili opens the chosen source and only attaches active tracks to the player', async () => {
   const { plugin, leaves, VideoView, obsidian } = pluginFixture();
   const url = 'https://www.bilibili.com/video/BV1vL411G7N7/';
